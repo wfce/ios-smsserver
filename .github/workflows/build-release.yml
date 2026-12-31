@@ -23,7 +23,11 @@ jobs:
 
       - name: Install dependencies
         run: |
-          brew install ldid cocoapods
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_UPGRADE=1
+          pod --version
+          command -v ldid || brew install ldid
+          ldid -h || true
           git clone --quiet --recursive --depth 1 https://github.com/theos/theos.git "$HOME/theos"
 
       - name: Apply tag version
