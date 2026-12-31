@@ -1,0 +1,74 @@
+name: SMServer Intel without Homebrew
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check preinstalled tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          pod --version
+          openssl version
+          python3 --version
+      - name: Download and verify Intel ldid
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/sign-tools"
+          mkdir -p "$dir"
+          cd "$dir"
+          curl -fsSL --retry 2 --max-time 45 https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64 -o ldid
+          echo 'd15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6  ldid' | shasum -a 256 -c -
+          chmod 755 ldid
+          otool -L ./ldid
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Test signing a temporary executable
+        run: |
+          set -eu
+          command -v ldid
+          printf 'int main(void){return 0;}\n' | xcrun clang -x c - -o "$RUNNER_TEMP/probe"
+          ldid -S "$RUNNER_TEMP/probe"
+      - name: Fetch Theos
+        timeout-minutes: 8
+        run: |
+          git clone --depth 1 --recursive --jobs 4 https://github.com/theos/theos.git "$HOME/theos"
+          git -C "$HOME/theos" rev-parse HEAD
+          test -d "$HOME/theos/makefiles"
+      - name: Install app pods
+        timeout-minutes: 8
+        working-directory: src
+        run: |
+          if [ ! -d Pods ]; then pod install; fi
+      - name: Build rootless debs
+        run: |
+          export THEOS="$HOME/theos"
+          bash package/build-rootless.sh
+      - name: Verify packages
+        run: |
+          set -euo pipefail
+          cd package/out
+          packages=(*.deb)
+          test "${#packages[@]}" -eq 2
+          for deb in "${packages[@]}"; do
+            ar -t "$deb" | grep -Fx debian-binary
+            ar -t "$deb" | grep -E '^data\.tar'
+          done
+          shasum -a 256 ./*.deb > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: smserver-rootless-debs
+          path: |
+            package/out/*.deb
+            package/out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
