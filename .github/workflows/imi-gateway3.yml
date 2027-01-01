@@ -1,4 +1,4 @@
-name: SMServer SE2 WSS Relay 0.10.3 Dual Keepalive + Native Voice
+name: SMServer SE2 Gateway 3 0.11.0 Dual Keepalive + Native Voice
 on:
   workflow_dispatch:
 permissions:
@@ -25,7 +25,7 @@ jobs:
            Depends: openssl, com.janshai.libsmserver (>= 0.9.3)
            Name: SMServer
           -Version: 0.9.4
-          +Version: 0.10.3
+          +Version: 0.11.0
            Architecture: iphoneos-arm64
            Description: Send texts from your browser!
            Maintainer: June Welker <junewelker@gmail.com>
@@ -57,7 +57,7 @@ jobs:
           +  rm -f "$flag"
           +elif [ -f "$flag" ]; then
           +  size=$(wc -c < "$flag")
-          +  if [ "$size" -ge 64 ] && [ "$size" -le 2113 ] && LC_ALL=C grep -Eq '^[0-9a-fA-F]{64}$' "$flag"; then
+          +  if grep -Fq "https://imi.rest/g3" "$flag" && [ "$size" -ge 64 ] && [ "$size" -le 2113 ] && LC_ALL=C grep -Eq '^[0-9a-fA-F]{64}$' "$flag"; then
           +    mkdir -p "$ipc_dir/main-run/enabled"
           +  else
           +    rm -f "$flag"
@@ -367,7 +367,7 @@ jobs:
            
            	func stop() {
           +        guard !MainService.enabled else {
-          +            lastError = "请先在设置中关闭 WSS 和主服务保活"
+          +            lastError = "请先在设置中关闭 Gateway 3 和主服务保活"
           +            return
           +        }
            		guard !isBusy, isRunning else { return }
@@ -441,13 +441,13 @@ jobs:
           +    private let status = "/var/mobile/Library/SMServer/wss.status"
           +    @State private var enabled = FileManager.default.fileExists(atPath: TunnelPanel.flag)
           +    @State private var notice = ""
-          +    private static let standard = "wss://imi.rest/tunnel"
-          +    @State private var address = UserDefaults.standard.string(forKey: "imiWSSAddress") ?? TunnelPanel.standard
+          +    private static let standard = "https://imi.rest/g3"
+          +    @State private var address = UserDefaults.standard.string(forKey: "imiG3Address") ?? TunnelPanel.standard
           +    @State private var confirm = false
           +    private var trimmed: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
           +    private func valid() -> Bool {
           +        guard !trimmed.utf8.contains(0), trimmed.withCString({ IMIValidURL($0) }) == 1 else {
-          +            notice = "请输入有效的 wss:// 地址，不含账号、查询参数或片段。"
+          +            notice = "请使用 https://imi.rest/g3"
           +            return false
           +        }
           +        return true
@@ -455,7 +455,7 @@ jobs:
           +    private func saveAddress() {
           +        guard valid() else { return }
           +        address = trimmed
-          +        UserDefaults.standard.set(address, forKey: "imiWSSAddress")
+          +        UserDefaults.standard.set(address, forKey: "imiG3Address")
           +        notice = "地址已保存"
           +    }
           +    private func requestChange(_ on: Bool) {
@@ -475,7 +475,7 @@ jobs:
           +                guard MainService.allowed(Settings.shared()) else { notice = "请启用 TLS、身份验证、API Token，并使用 8741 和 8740"; return }
           +                try fm.createDirectory(atPath: MainService.flag, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
           +            } else {
-          +                guard !enabled else { notice = "请先关闭 WSS 反向隧道"; return }
+          +                guard !enabled else { notice = "请先关闭 Gateway 3"; return }
           +                guard rmdir(MainService.flag) == 0 else { throw CocoaError(.fileWriteUnknown) }
           +            }
           +            managed = on
@@ -490,7 +490,7 @@ jobs:
           +                let s = Settings.shared()
           +                guard controller.isRunning, !controller.isBusy else { notice = "请先启动首页服务"; return }
           +                guard s.server_port == 8741, s.socket_port == 8740, s.is_secure, s.require_authentication, s.api_token_enabled, !s.api_token.isEmpty else { notice = "请启用 TLS、身份验证和 API Token，端口使用 8741 和 8740"; return }
-          +                let key = SHA256.hash(data: Data(("imi-wss-v1:" + s.api_token).utf8)).map { String(format: "%02x", $0) }.joined()
+          +                let key = SHA256.hash(data: Data(("imi-g3:" + s.api_token).utf8)).map { String(format: "%02x", $0) }.joined()
           +                let temp = status + UUID().uuidString
           +                defer { try? fm.removeItem(atPath: temp) }
           +                try Data((key + "\n" + trimmed).utf8).write(to: URL(fileURLWithPath: temp), options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
@@ -511,7 +511,7 @@ jobs:
           +                    Text(controller.isRunning ? "后台守护运行中，退出应用不影响服务" : "等待守护启动。若持续未启动，请检查越狱状态和服务配置。")
           +                        .font(.footnote).foregroundColor(.secondary)
           +                }
-          +                Text("WSS 地址").font(.caption).foregroundColor(.secondary)
+          +                Text("Gateway 3 地址").font(.caption).foregroundColor(.secondary)
           +            }
           +            TextField(Self.standard, text: $address)
           +                .keyboardType(.URL)
@@ -523,12 +523,12 @@ jobs:
           +                Button("保存地址") { saveAddress() }
           +                Button("恢复默认地址") { address = Self.standard; saveAddress() }
           +            }
-          +            Toggle("启用 WSS 反向隧道", isOn: Binding(get: { enabled }, set: requestChange))
+          +            Toggle("启用 Gateway 3", isOn: Binding(get: { enabled }, set: requestChange))
           +                .alert("信任此服务器？", isPresented: $confirm) {
           +                    Button("取消", role: .cancel) {}
           +                    Button("信任并连接") { change(true) }
           +                } message: {
-          +                    Text("将向 " + trimmed + " 发送配对凭据，并允许其连接本机 8740 和 8741。仅连接你信任的服务器。")
+          +                    Text("允许 " + trimmed + " 通过本机服务收发 iMessage 和附件。")
           +                }
           +            Text(controller.isRunning ? "SMServer：运行中" : "SMServer：未运行")
           +            if enabled {
@@ -541,7 +541,7 @@ jobs:
           +                    Text(context.date.timeIntervalSince(date) < 12 ? (message ?? "读取中") : (context.date.timeIntervalSince(since) < 25 ? "正在启动" : "后台进程未响应"))
           +                }
           +            }
-          +            Text(notice.isEmpty ? "仅转发本机 8740 和 8741。修改地址前请关闭隧道，首页服务可保持运行。" : notice).font(.footnote).foregroundColor(.secondary)
+          +            Text(notice.isEmpty ? "MQTT 通知，HTTPS 收发。请保持首页服务运行。" : notice).font(.footnote).foregroundColor(.secondary)
           +        }
           +    }
           +}
@@ -632,7 +632,7 @@ jobs:
           +                #if IMI_WG_BUILD
           +                let file = "/var/mobile/Library/SMServer/wss"
           +                guard FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") else { exit(0) }
-          +                guard IMIStart() == 1 else {
+          +                guard let api = UserDefaults.standard.string(forKey: "api_token"), api.withCString({ IMIStart($0) }) == 1 else {
           +                    try? Data("启动失败，请检查配置及文件权限".utf8).write(to: URL(fileURLWithPath: file + ".status"), options: .atomic)
           +                    exit(2)
           +                }
@@ -659,7 +659,7 @@ jobs:
            #import "PrivateHeaders.h"
            #import "../ios/Sender.h"
           +extern int IMIValidURL(const char * _Nonnull address);
-          +extern int IMIStart(void);
+          +extern int IMIStart(const char * _Nonnull token);
           +extern void IMIRebind(void);
            #else
            #import "../mac/Sender.m"
@@ -695,102 +695,21 @@ jobs:
            	var server_port: Int = UserDefaults.standard.object(forKey: "port") as? Int ?? 8741
            	var socket_port: Int = UserDefaults.standard.object(forKey: "socket_port") as? Int ?? 8740
            	var password: String = UserDefaults.standard.object(forKey: "password") as? String ?? "toor"
-          diff --git a/tunnel/address_test.go b/tunnel/address_test.go
-          new file mode 100644
-          index 0000000..b9c5f21
-          --- /dev/null
-          +++ b/tunnel/address_test.go
-          @@ -0,0 +1,24 @@
-          +package main
-          +
-          +import (
-          +	"strings"
-          +	"testing"
-          +)
-          +
-          +func TestAddress(t *testing.T) {
-          +	k := strings.Repeat("a", 64)
-          +	for _, a := range []string{"wss://imi.rest/tunnel", "wss://relay.example:8443/custom", "wss://[::1]:443/"} {
-          +		key, url, ok := parseFlag(k + "\n" + a)
-          +		if !ok || key != k || url != a {
-          +			t.Fatal(a)
-          +		}
-          +	}
-          +	if _, url, ok := parseFlag(k); !ok || url != "wss://imi.rest/tunnel" {
-          +		t.Fatal("legacy")
-          +	}
-          +	for _, a := range []string{"", "ws://host", "https://host", "wss://", "wss://user@host", "wss://host:0", "wss://host:65536", "wss://host/#frag", "wss://host/?token=x", "wss://host/\nx", "wss://host/ a"} {
-          +		if _, _, ok := parseFlag(k + "\n" + a); ok {
-          +			t.Fatal(a)
-          +		}
-          +	}
-          +}
-          diff --git a/tunnel/client.go b/tunnel/client.go
-          new file mode 100644
-          index 0000000..5e86245
-          --- /dev/null
-          +++ b/tunnel/client.go
-          @@ -0,0 +1,43 @@
-          +package main
-          +
-          +import (
-          +	"context"
-          +	"github.com/coder/websocket"
-          +	"github.com/hashicorp/yamux"
-          +	"net"
-          +	"net/http"
-          +	"time"
-          +)
-          +
-          +func connect(ctx context.Context, url, key string) (*yamux.Session, int, error) {
-          +	d, cancel := context.WithTimeout(ctx, 12*time.Second)
-          +	defer cancel()
-          +	ws, r, e := websocket.Dial(d, url, &websocket.DialOptions{HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, HTTPHeader: http.Header{"Authorization": {"Bearer " + key}}})
-          +	if e != nil {
-          +		if r != nil {
-          +			return nil, r.StatusCode, e
-          +		}
-          +		return nil, 0, e
-          +	}
-          +	s, e := yamux.Server(websocket.NetConn(ctx, ws, websocket.MessageBinary), options())
-          +	if e != nil {
-          +		ws.CloseNow()
-          +	}
-          +	return s, 101, e
-          +}
-          +func accept(s *yamux.Session, dial func(string) (net.Conn, error)) {
-          +	defer s.Close()
-          +	slots := make(chan struct{}, 48)
-          +	for {
-          +		c, e := s.Accept()
-          +		if e != nil {
-          +			return
-          +		}
-          +		select {
-          +		case slots <- struct{}{}:
-          +			go func() { defer func() { <-slots }(); handle(c, dial) }()
-          +		default:
-          +			c.Close()
-          +		}
-          +	}
-          +}
           diff --git a/tunnel/export.go b/tunnel/export.go
           new file mode 100644
-          index 0000000..037756f
           --- /dev/null
           +++ b/tunnel/export.go
-          @@ -0,0 +1,150 @@
+          @@ -0,0 +1,104 @@
           +package main
           +
           +import "C"
           +import (
-          +	"context"
           +	"encoding/hex"
-          +	"fmt"
+          +
           +	"net"
-          +	"net/url"
+          +
           +	"os"
-          +	"strconv"
+          +
           +	"strings"
           +	"sync/atomic"
           +	"time"
@@ -798,24 +717,12 @@ jobs:
           +
           +const flag = "/var/mobile/Library/SMServer/wg-run/enabled"
           +const status = "/var/mobile/Library/SMServer/wss.status"
-          +const endpoint = "wss://imi.rest/tunnel"
+          +const endpoint = "https://imi.rest/g3"
           +
           +var reset = make(chan struct{}, 1)
           +var state atomic.Value
           +
-          +func validURL(a string) bool {
-          +	u, e := url.Parse(a)
-          +	if len(a) > 2048 || e != nil || u.Scheme != "wss" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(a, "?# \\") || strings.HasSuffix(u.Host, ":") {
-          +		return false
-          +	}
-          +	if p := u.Port(); p != "" {
-          +		n, e := strconv.ParseUint(p, 10, 16)
-          +		if e != nil || n == 0 {
-          +			return false
-          +		}
-          +	}
-          +	return true
-          +}
+          +func validURL(a string) bool { return a == endpoint }
           +func parseFlag(raw string) (string, string, bool) {
           +	key, a, found := strings.Cut(raw, "\n")
           +	if !found {
@@ -833,45 +740,8 @@ jobs:
           +	return 0
           +}
           +
-          +func daemon(key, endpoint string) {
-          +	delay := time.Second
-          +	for {
-          +		ctx, cancel := context.WithCancel(context.Background())
-          +		done := make(chan struct{})
-          +		go func() {
-          +			select {
-          +			case <-reset:
-          +				cancel()
-          +			case <-done:
-          +			}
-          +		}()
-          +		state.Store("正在连接")
-          +		s, code, e := connect(ctx, endpoint, key)
-          +		if e == nil {
-          +			state.Store("已连接")
-          +			delay = time.Second
-          +			accept(s, func(a string) (net.Conn, error) { return net.DialTimeout("tcp4", a, 3*time.Second) })
-          +			state.Store("连接断开，正在重连")
-          +		} else if code == 404 || code == 401 {
-          +			state.Store("配对失败，请核对 API Token")
-          +		} else if code != 0 {
-          +			state.Store(fmt.Sprintf("连接失败 HTTP %d，正在重试", code))
-          +		} else {
-          +			state.Store("网络或 TLS 异常，正在重试")
-          +		}
-          +		close(done)
-          +		cancel()
-          +		select {
-          +		case <-reset:
-          +			delay = time.Second
-          +		case <-time.After(delay):
-          +			delay = min(delay*2, 30*time.Second)
-          +		}
-          +	}
-          +}
-          +
           +//export IMIStart
-          +func IMIStart() C.int {
+          +func IMIStart(raw *C.char) C.int {
           +	st, e := os.Lstat(flag)
           +	if e != nil || !st.Mode().IsRegular() || st.Size() > 2113 || st.Mode().Perm()&0077 != 0 {
           +		return 0
@@ -885,7 +755,11 @@ jobs:
           +		return 0
           +	}
           +	state.Store("正在启动")
-          +	go daemon(key, address)
+          +	token := C.GoString(raw)
+          +	if address != endpoint || len(token) < 16 || key != sum("imi-g3:"+token) {
+          +		return 0
+          +	}
+          +	go daemon(key, token)
           +	go func() {
           +		var ports string
           +		for i := 0; ; i++ {
@@ -900,7 +774,7 @@ jobs:
           +			if i%10 == 0 || ports != "本机端口可达" {
           +				missing := []string{}
           +				for id := byte(0); id < 2; id++ {
-          +					a := target(id)
+          +					a := []string{"127.0.0.1:8740", "127.0.0.1:8741"}[id]
           +					c, e := net.DialTimeout("tcp4", a, time.Second)
           +					if e != nil {
           +						missing = append(missing, a[len(a)-4:])
@@ -930,144 +804,302 @@ jobs:
           +	}
           +}
           +func main() {}
+          diff --git a/tunnel/mobile.go b/tunnel/mobile.go
+          new file mode 100644
+          --- /dev/null
+          +++ b/tunnel/mobile.go
+          @@ -0,0 +1,217 @@
+          +package main
+          +
+          +import (
+          +	"bytes"
+          +	"context"
+          +	"crypto/sha256"
+          +	"crypto/tls"
+          +	"crypto/x509"
+          +	"encoding/json"
+          +	"errors"
+          +	"fmt"
+          +	"github.com/eclipse/paho.golang/autopaho"
+          +	"github.com/eclipse/paho.golang/paho"
+          +	"github.com/gorilla/websocket"
+          +	"io"
+          +	"net/http"
+          +	"net/url"
+          +	"os"
+          +	"regexp"
+          +	"strings"
+          +	"sync/atomic"
+          +	"time"
+          +)
+          +
+          +type job3 struct {
+          +	ID, Path, Method string
+          +	Body             []byte
+          +	Until            int64
+          +}
+          +type ack3 struct {
+          +	ID     string
+          +	Status int
+          +	Body   []byte
+          +}
+          +
+          +func sum(s string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(s))) }
+          +func once3(d, k string, fn func() ack3) ack3 {
+          +	p := d + "/" + k
+          +	bad := ack3{ID: k, Status: 502}
+          +	f, e := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+          +	if e != nil {
+          +		var a ack3
+          +		b, e := os.ReadFile(p)
+          +		if e == nil && json.Unmarshal(b, &a) == nil {
+          +			return a
+          +		}
+          +		return bad
+          +	}
+          +	f.Close()
+          +	a := fn()
+          +	b, _ := json.Marshal(a)
+          +	if os.WriteFile(p+".tmp", b, 0600) == nil {
+          +		os.Rename(p+".tmp", p)
+          +	}
+          +	return a
+          +}
+          +
+          +var validID = regexp.MustCompile("^[a-f0-9]{48}$")
+          +
+          +func daemon(key, token string) {
+          +	root := "/var/mobile/Library/SMServer/g3"
+          +	if os.MkdirAll(root, 0700) != nil {
+          +		return
+          +	}
+          +	go func() {
+          +		for {
+          +			fs, _ := os.ReadDir(root)
+          +			for _, f := range fs {
+          +				if st, e := f.Info(); e == nil && time.Since(st.ModTime()) > time.Hour {
+          +					os.Remove(root + "/" + f.Name())
+          +				}
+          +			}
+          +			time.Sleep(10 * time.Minute)
+          +		}
+          +	}()
+          +	noRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+          +	edge := http.Client{Timeout: 27 * time.Second, CheckRedirect: noRedirect}
+          +	call := func(path string, p []byte, j *job3) bool {
+          +		r, _ := http.NewRequest("POST", endpoint+"/"+path, bytes.NewReader(p))
+          +		r.Header.Set("Authorization", "Bearer "+key)
+          +		r.Header.Set("Content-Type", "application/json")
+          +		res, e := edge.Do(r)
+          +		if e != nil {
+          +			return false
+          +		}
+          +		defer res.Body.Close()
+          +		if j == nil {
+          +			return res.StatusCode == 204
+          +		}
+          +		return res.StatusCode == 200 && json.NewDecoder(io.LimitReader(res.Body, 36<<20)).Decode(j) == nil
+          +	}
+          +	pin := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true, VerifyConnection: func(c tls.ConnectionState) error {
+          +		if len(c.PeerCertificates) > 0 && sum(string(c.PeerCertificates[0].Raw)) == "80232e8cefca66aca3e3356c28df37cc464f17cb5610c7be6bb31fb080cec85d" && time.Now().Before(c.PeerCertificates[0].NotAfter) {
+          +			return nil
+          +		}
+          +		return errors.New("local certificate mismatch")
+          +	}}
+          +	local := http.Client{Transport: &http.Transport{TLSClientConfig: pin}, CheckRedirect: noRedirect}
+          +	go func() {
+          +		dial := websocket.Dialer{TLSClientConfig: pin, HandshakeTimeout: 6 * time.Second}
+          +		for ; ; time.Sleep(2 * time.Second) {
+          +			c, _, e := dial.Dial("wss://127.0.0.1:8740/?token="+url.QueryEscape(token), nil)
+          +			if e != nil {
+          +				continue
+          +			}
+          +			c.SetReadLimit(4 << 20)
+          +			for {
+          +				_, p, e := c.ReadMessage()
+          +				if e != nil {
+          +					break
+          +				}
+          +				if json.Valid(p) {
+          +					for !call("event", p, nil) {
+          +						time.Sleep(2 * time.Second)
+          +					}
+          +				}
+          +			}
+          +			c.Close()
+          +		}
+          +	}()
+          +	jobs := make(chan job3)
+          +	for i := 0; i < 4; i++ {
+          +		go func() {
+          +			for j := range jobs {
+          +				if !validID.MatchString(j.ID) || !strings.HasPrefix(j.Path, "/api/v1/") || time.Now().Unix() >= j.Until {
+          +					continue
+          +				}
+          +				process := func() ack3 {
+          +					bad := ack3{ID: j.ID, Status: 502}
+          +					ctx, cancel := context.WithDeadline(context.Background(), time.Unix(j.Until, 0))
+          +					defer cancel()
+          +					r, e := http.NewRequestWithContext(ctx, j.Method, "https://127.0.0.1:8741"+j.Path, bytes.NewReader(j.Body))
+          +					if e != nil {
+          +						return bad
+          +					}
+          +					r.Header.Set("Authorization", "Bearer "+token)
+          +					r.Header.Set("Content-Type", "application/json")
+          +					res, e := local.Do(r)
+          +					if e != nil {
+          +						return bad
+          +					}
+          +					defer res.Body.Close()
+          +					p, e := io.ReadAll(io.LimitReader(res.Body, 25<<20))
+          +					if e != nil {
+          +						return bad
+          +					}
+          +					return ack3{j.ID, res.StatusCode, p}
+          +				}
+          +				var a ack3
+          +				if j.Method == "GET" {
+          +					a = process()
+          +				} else {
+          +					a = once3(root, j.ID, process)
+          +				}
+          +				p, _ := json.Marshal(a)
+          +				for time.Now().Unix() < j.Until && !call("ack", p, nil) {
+          +					time.Sleep(time.Second)
+          +				}
+          +			}
+          +		}()
+          +	}
+          +	pool := x509.NewCertPool()
+          +	pool.AppendCertsFromPEM([]byte(`-----BEGIN CERTIFICATE-----
+          +MIIBkTCCATagAwIBAgIUYRzMV7ZMKAa4uXHlOdA5X84maPswCgYIKoZIzj0EAwIw
+          +EzERMA8GA1UEAwwIaW1pLnJlc3QwHhcNMjcwMTAxMDkxNzU3WhcNMzExMjMxMDkx
+          +NzU3WjATMREwDwYDVQQDDAhpbWkucmVzdDBZMBMGByqGSM49AgEGCCqGSM49AwEH
+          +A0IABO1X3XRd7tbV50KcyQScyVLlhc0UZ7IE1KUEQNA0dviIPNNkEEW+qitewaGg
+          +2t5P48rnc2XGNgVbfAT+d9FJquWjaDBmMB0GA1UdDgQWBBSFVcLLyZaa8iKtP4kW
+          +IohM+zPppTAfBgNVHSMEGDAWgBSFVcLLyZaa8iKtP4kWIohM+zPppTAPBgNVHRMB
+          +Af8EBTADAQH/MBMGA1UdEQQMMAqCCGltaS5yZXN0MAoGCCqGSM49BAMCA0kAMEYC
+          +IQCW+XzjXogssYhejiRdh7VYpCyhYkIf2ZwZpm+fGlussgIhAJKT65ZspsVnAOLF
+          +mY59lVdcJBkLcZy2fQ1VHKuELEKj
+          +-----END CERTIFICATE-----`))
+          +	addr, _ := url.Parse("tls://173.249.210.189:8883")
+          +	wake := make(chan bool, 1)
+          +	var live atomic.Bool
+          +	_, _ = autopaho.NewConnection(context.Background(), autopaho.ClientConfig{ServerUrls: []*url.URL{addr}, TlsCfg: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: "imi.rest"}, KeepAlive: 20, SessionExpiryInterval: 86400, ConnectUsername: "se2", ConnectPassword: []byte(sum(key)),
+          +		OnConnectionUp: func(c *autopaho.ConnectionManager, _ *paho.Connack) {
+          +			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+          +			defer cancel()
+          +			s, e := c.Subscribe(ctx, &paho.Subscribe{Subscriptions: []paho.SubscribeOptions{{Topic: "imi/se2/wake", QoS: 1}}})
+          +			live.Store(e == nil && len(s.Reasons) == 1 && s.Reasons[0] < 128)
+          +		},
+          +		ClientConfig: paho.ClientConfig{ClientID: "se2", OnClientError: func(error) { live.Store(false) }, OnServerDisconnect: func(*paho.Disconnect) { live.Store(false) }, OnPublishReceived: []func(paho.PublishReceived) (bool, error){func(paho.PublishReceived) (bool, error) {
+          +			select {
+          +			case wake <- true:
+          +			default:
+          +			}
+          +			return true, nil
+          +		}}}})
+          +	for {
+          +		var j job3
+          +		path := "next"
+          +		if !live.Load() {
+          +			path += "?wait"
+          +		}
+          +		if !call(path, nil, &j) {
+          +			state.Store("HTTPS 重连中")
+          +			time.Sleep(2 * time.Second)
+          +			continue
+          +		}
+          +		if j.ID != "" {
+          +			jobs <- j
+          +			continue
+          +		}
+          +		if live.Load() {
+          +			state.Store("MQTT 已连接")
+          +			select {
+          +			case <-wake:
+          +			case <-reset:
+          +			case <-time.After(6 * time.Second):
+          +			}
+          +		} else {
+          +			state.Store("HTTPS 长轮询")
+          +		}
+          +	}
+          +}
+          diff --git a/tunnel/mobile_test.go b/tunnel/mobile_test.go
+          new file mode 100644
+          --- /dev/null
+          +++ b/tunnel/mobile_test.go
+          @@ -0,0 +1,31 @@
+          +package main
+          +
+          +import (
+          +	"os"
+          +	"sync"
+          +	"sync/atomic"
+          +	"testing"
+          +	"time"
+          +)
+          +
+          +func TestSingleSubmit(t *testing.T) {
+          +	d := t.TempDir()
+          +	var n atomic.Int32
+          +	var w sync.WaitGroup
+          +	for i := 0; i < 8; i++ {
+          +		w.Add(1)
+          +		go func() {
+          +			defer w.Done()
+          +			once3(d, "task", func() ack3 { n.Add(1); time.Sleep(time.Millisecond); return ack3{Status: 202} })
+          +		}()
+          +	}
+          +	w.Wait()
+          +	a := once3(d, "task", func() ack3 { panic("repeat") })
+          +	if a.Status != 202 || n.Load() != 1 {
+          +		t.Fatal(a.Status, n.Load())
+          +	}
+          +	os.WriteFile(d+"/unknown", nil, 0600)
+          +	if once3(d, "unknown", func() ack3 { panic("unsafe retry") }).Status == 202 {
+          +		t.Fatal("uncertain")
+          +	}
+          +}
           diff --git a/tunnel/go.mod b/tunnel/go.mod
           new file mode 100644
-          index 0000000..7699773
           --- /dev/null
           +++ b/tunnel/go.mod
-          @@ -0,0 +1,8 @@
+          @@ -0,0 +1,10 @@
           +module imi/tunnel
           +
           +go 1.23.1
           +
           +require (
-          +	github.com/coder/websocket v1.8.14
-          +	github.com/hashicorp/yamux v0.1.2
+          +	github.com/eclipse/paho.golang v0.22.0
+          +	github.com/gorilla/websocket v1.5.3
           +)
+          +
+          +require golang.org/x/net v0.27.0 // indirect
           diff --git a/tunnel/go.sum b/tunnel/go.sum
           new file mode 100644
-          index 0000000..f3dabd3
           --- /dev/null
           +++ b/tunnel/go.sum
-          @@ -0,0 +1,4 @@
-          +github.com/coder/websocket v1.8.14 h1:9L0p0iKiNOibykf283eHkKUHHrpG7f65OE3BhhO7v9g=
-          +github.com/coder/websocket v1.8.14/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
-          +github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=
-          +github.com/hashicorp/yamux v0.1.2/go.mod h1:C+zze2n6e/7wshOZep2A70/aQU6QBRWJO/G6FT1wIns=
-          diff --git a/tunnel/relay.go b/tunnel/relay.go
-          new file mode 100644
-          index 0000000..26d97b4
-          --- /dev/null
-          +++ b/tunnel/relay.go
-          @@ -0,0 +1,58 @@
-          +package main
-          +
-          +import (
-          +	"github.com/hashicorp/yamux"
-          +	"io"
-          +	"net"
-          +	"time"
-          +)
-          +
-          +func options() *yamux.Config {
-          +	c := yamux.DefaultConfig()
-          +	c.LogOutput = io.Discard
-          +	c.KeepAliveInterval = 15 * time.Second
-          +	c.ConnectionWriteTimeout = 10 * time.Second
-          +	c.StreamOpenTimeout = 10 * time.Second
-          +	return c
-          +}
-          +func target(id byte) string {
-          +	switch id {
-          +	case 0:
-          +		return "127.0.0.1:8740"
-          +	case 1:
-          +		return "127.0.0.1:8741"
-          +	}
-          +	return ""
-          +}
-          +func pump(a, b net.Conn) {
-          +	defer a.Close()
-          +	defer b.Close()
-          +	done := make(chan struct{}, 2)
-          +	go func() { io.Copy(a, b); done <- struct{}{} }()
-          +	go func() { io.Copy(b, a); done <- struct{}{} }()
-          +	<-done
-          +}
-          +func handle(s net.Conn, dial func(string) (net.Conn, error)) {
-          +	defer s.Close()
-          +	var id [1]byte
-          +	s.SetReadDeadline(time.Now().Add(5 * time.Second))
-          +	if _, e := io.ReadFull(s, id[:]); e != nil || target(id[0]) == "" {
-          +		return
-          +	}
-          +	s.SetReadDeadline(time.Time{})
-          +	c, e := dial(target(id[0]))
-          +	if e == nil {
-          +		pump(c, s)
-          +	}
-          +}
-          +func sendStream(session *yamux.Session, c net.Conn, id byte) {
-          +	defer c.Close()
-          +	s, e := session.Open()
-          +	if e != nil {
-          +		return
-          +	}
-          +	defer s.Close()
-          +	if _, e = s.Write([]byte{id}); e == nil {
-          +		pump(c, s)
-          +	}
-          +}
-          diff --git a/tunnel/relay_test.go b/tunnel/relay_test.go
-          new file mode 100644
-          index 0000000..be65b90
-          --- /dev/null
-          +++ b/tunnel/relay_test.go
-          @@ -0,0 +1,44 @@
-          +package main
-          +
-          +import (
-          +	"github.com/hashicorp/yamux"
-          +	"io"
-          +	"net"
-          +	"testing"
-          +	"time"
-          +)
-          +
-          +func TestRelay(t *testing.T) {
-          +	if target(2) != "" || target(0) != "127.0.0.1:8740" || target(1) != "127.0.0.1:8741" {
-          +		t.Fatal("ports")
-          +	}
-          +	a, b := net.Pipe()
-          +	c, _ := yamux.Client(a, options())
-          +	s, _ := yamux.Server(b, options())
-          +	defer c.Close()
-          +	defer s.Close()
-          +	for _, id := range []byte{0, 1} {
-          +		x, y := net.Pipe()
-          +		defer x.Close()
-          +		x.SetDeadline(time.Now().Add(time.Second * 3))
-          +		go sendStream(c, y, id)
-          +		z, e := s.Accept()
-          +		if e != nil {
-          +			t.Fatal(e)
-          +		}
-          +		go handle(z, func(addr string) (net.Conn, error) {
-          +			if addr != target(id) {
-          +				t.Error("target")
-          +			}
-          +			p, q := net.Pipe()
-          +			go func() { defer q.Close(); io.Copy(q, q) }()
-          +			return p, nil
-          +		})
-          +		x.Write([]byte("test"))
-          +		buf := make([]byte, 4)
-          +		if _, e := io.ReadFull(x, buf); e != nil || string(buf) != "test" {
-          +			t.Fatal(e)
-          +		}
-          +		x.Close()
-          +	}
-          +}
+          @@ -0,0 +1,18 @@
+          +github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
+          +github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
+          +github.com/eclipse/paho.golang v0.22.0 h1:JhhUngr8TBlyUZDZw/L6WVayPi9qmSmdWeki48i5AVE=
+          +github.com/eclipse/paho.golang v0.22.0/go.mod h1:9ZiYJ93iEfGRJri8tErNeStPKLXIGBHiqbHV74t5pqI=
+          +github.com/google/go-cmp v0.5.9 h1:O2Tfq5qg4qc4AmwVlvv0oLiVAGB7enBSJ2x2DqQFi38=
+          +github.com/google/go-cmp v0.5.9/go.mod h1:17dUlkBOakJ0+DkrSSNjCkIjxS6bF9zb3elmeNGIjoY=
+          +github.com/gorilla/websocket v1.5.3 h1:saDtZ6Pbx/0u+bgYQ3q96pZgCzfhKXGPqt7kZ72aNNg=
+          +github.com/gorilla/websocket v1.5.3/go.mod h1:YR8l580nyteQvAITg2hZ9XVh4b55+EU/adAjf1fMHhE=
+          +github.com/pmezard/go-difflib v1.0.0 h1:4DBwDE0NGyQoBHbLQYPwSUPoCMWR5BEzIk/f1lZbAQM=
+          +github.com/pmezard/go-difflib v1.0.0/go.mod h1:iKH77koFhYxTK1pcRnkKkqfTogsbg7gZNVY4sRDYZ/4=
+          +github.com/stretchr/testify v1.8.4 h1:CcVxjf3Q8PM0mHUKJCdn+eZZtm5yQwehR5yeSVQQcUk=
+          +github.com/stretchr/testify v1.8.4/go.mod h1:sz/lmYIOXD/1dqDmKjjqLyZ2RngseejIcXlSw2iwfAo=
+          +go.uber.org/goleak v1.2.1 h1:NBol2c7O1ZokfZ0LEU9K6Whx/KnwvepVetCUhtKja4A=
+          +go.uber.org/goleak v1.2.1/go.mod h1:qlT2yGI9QafXHhZZLxlSuNsMw3FFLxBr+tBRlmO1xH4=
+          +golang.org/x/net v0.27.0 h1:5K3Njcw06/l2y9vpGCSdcxWOYHOUk3dVNGDXN+FvAys=
+          +golang.org/x/net v0.27.0/go.mod h1:dDi0PyhWNoiUOrAS8uXv/vnScO4wnHQO4mj9fn/RytE=
+          +gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
+          +gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
           END_PATCH
       - name: Apply embedded imi-voice patch
         run: |
@@ -1535,7 +1567,7 @@ jobs:
           +    private let root = URL(fileURLWithPath: "/var/mobile/Library/SMServer/pull-v1", isDirectory: true)
           +    private let queue: OperationQueue = {
           +        let q = OperationQueue()
-          +        q.maxConcurrentOperationCount = 2
+          +        q.maxConcurrentOperationCount = 3
           +        return q
           +    }()
           +    private lazy var session: URLSession = {
@@ -1697,7 +1729,7 @@ jobs:
         with:
           go-version: '1.24.x'
           cache-dependency-path: tunnel/go.sum
-      - name: Verify isolated WSS relay
+      - name: Verify isolated Gateway 3 relay
         working-directory: tunnel
         run: go test -timeout 45s .
       - name: Check preinstalled tools
