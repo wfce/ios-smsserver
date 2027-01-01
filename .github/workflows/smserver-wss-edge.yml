@@ -1,4 +1,4 @@
-name: SMServer SE2 WSS Relay 0.10.0 Edge
+name: SMServer SE2 WSS Relay 0.10.1
 on:
   workflow_dispatch:
 permissions:
@@ -17,7 +17,7 @@ jobs:
           set -euo pipefail
           git apply --whitespace=nowarn - <<'END_PATCH'
           diff --git a/package/DEBIAN/control b/package/DEBIAN/control
-          index 187f43c..aa29878 100644
+          index 187f43c..af57487 100644
           --- a/package/DEBIAN/control
           +++ b/package/DEBIAN/control
           @@ -1,7 +1,7 @@
@@ -25,7 +25,7 @@ jobs:
            Depends: openssl, com.janshai.libsmserver (>= 0.9.3)
            Name: SMServer
           -Version: 0.9.4
-          +Version: 0.10.0
+          +Version: 0.10.1
            Architecture: iphoneos-arm64
            Description: Send texts from your browser!
            Maintainer: June Welker <junewelker@gmail.com>
@@ -252,10 +252,10 @@ jobs:
            					"-l\"z\"",
            					"-framework",
           diff --git a/src/SMServer/ios/SettingsView.swift b/src/SMServer/ios/SettingsView.swift
-          index e4e7603..c6f16f9 100644
+          index e4e7603..386c98a 100644
           --- a/src/SMServer/ios/SettingsView.swift
           +++ b/src/SMServer/ios/SettingsView.swift
-          @@ -1,5 +1,51 @@
+          @@ -1,5 +1,93 @@
            import SwiftUI
            import UIKit
           +import CryptoKit
@@ -266,6 +266,30 @@ jobs:
           +    private let status = "/var/mobile/Library/SMServer/wss.status"
           +    @State private var enabled = FileManager.default.fileExists(atPath: TunnelPanel.flag)
           +    @State private var notice = ""
+          +    private static let standard = "wss://imi.rest/tunnel"
+          +    @State private var address = UserDefaults.standard.string(forKey: "imiWSSAddress") ?? TunnelPanel.standard
+          +    @State private var confirm = false
+          +    private var trimmed: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+          +    private func valid() -> Bool {
+          +        guard !trimmed.utf8.contains(0), trimmed.withCString({ IMIValidURL($0) }) == 1 else {
+          +            notice = "请输入有效的 wss:// 地址，不含账号、查询参数或片段。"
+          +            return false
+          +        }
+          +        return true
+          +    }
+          +    private func saveAddress() {
+          +        guard valid() else { return }
+          +        address = trimmed
+          +        UserDefaults.standard.set(address, forKey: "imiWSSAddress")
+          +        notice = "地址已保存"
+          +    }
+          +    private func requestChange(_ on: Bool) {
+          +        if on {
+          +            guard valid() else { return }
+          +            if trimmed != Self.standard { confirm = true; return }
+          +        }
+          +        change(on)
+          +    }
           +    private func change(_ on: Bool) {
           +        let fm = FileManager.default
           +        do {
@@ -276,10 +300,11 @@ jobs:
           +                let key = SHA256.hash(data: Data(("imi-wss-v1:" + s.api_token).utf8)).map { String(format: "%02x", $0) }.joined()
           +                let temp = status + UUID().uuidString
           +                defer { try? fm.removeItem(atPath: temp) }
-          +                try Data(key.utf8).write(to: URL(fileURLWithPath: temp), options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+          +                try Data((key + "\n" + trimmed).utf8).write(to: URL(fileURLWithPath: temp), options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
           +                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp)
           +                try? fm.removeItem(atPath: status)
           +                guard rename(temp, Self.flag) == 0 else { throw CocoaError(.fileWriteUnknown) }
+          +                saveAddress()
           +            } else { try fm.removeItem(atPath: Self.flag) }
           +            enabled = on
           +            notice = ""
@@ -287,7 +312,24 @@ jobs:
           +    }
           +    var body: some View {
           +        Section(header: Text("iMi 安全连接")) {
-          +            Toggle("启用 WSS 反向隧道", isOn: Binding(get: { enabled }, set: change))
+          +            Text("WSS 地址").font(.caption).foregroundColor(.secondary)
+          +            TextField(Self.standard, text: $address)
+          +                .keyboardType(.URL)
+          +                .textInputAutocapitalization(.never)
+          +                .disableAutocorrection(true)
+          +                .disabled(enabled)
+          +                .onChange(of: address) { _ in notice = "" }
+          +            if !enabled {
+          +                Button("保存地址") { saveAddress() }
+          +                Button("恢复默认地址") { address = Self.standard; saveAddress() }
+          +            }
+          +            Toggle("启用 WSS 反向隧道", isOn: Binding(get: { enabled }, set: requestChange))
+          +                .alert("信任此服务器？", isPresented: $confirm) {
+          +                    Button("取消", role: .cancel) {}
+          +                    Button("信任并连接") { change(true) }
+          +                } message: {
+          +                    Text("将向 " + trimmed + " 发送配对凭据，并允许其连接本机 8740 和 8741。仅连接你信任的服务器。")
+          +                }
           +            Text(controller.isRunning ? "SMServer：运行中" : "SMServer：未运行")
           +            if enabled {
           +                TimelineView(.periodic(from: Date(), by: 3)) { context in
@@ -299,7 +341,7 @@ jobs:
           +                    Text(context.date.timeIntervalSince(date) < 12 ? (message ?? "读取中") : (context.date.timeIntervalSince(since) < 25 ? "正在启动" : "后台进程未响应"))
           +                }
           +            }
-          +            Text(notice.isEmpty ? "仅转发本机 8740 和 8741 至 imi.rest。不占用系统 VPN，无需配置文件。" : notice).font(.footnote).foregroundColor(.secondary)
+          +            Text(notice.isEmpty ? "仅转发本机 8740 和 8741。修改地址前请关闭隧道，首页服务可保持运行。" : notice).font(.footnote).foregroundColor(.secondary)
           +        }
           +    }
           +}
@@ -307,7 +349,7 @@ jobs:
            
            struct SettingsView: View {
            	@Environment(\.dismiss) private var dismiss
-          @@ -23,7 +69,10 @@ struct SettingsView: View {
+          @@ -23,7 +111,10 @@ struct SettingsView: View {
            	var body: some View {
            		NavigationView {
            			Form {
@@ -363,13 +405,14 @@ jobs:
            
            			guard !sets.show_help else {
           diff --git a/src/SMServer/shared/SMServer-Bridging-Header.h b/src/SMServer/shared/SMServer-Bridging-Header.h
-          index b6e5668..bab56fb 100644
+          index b6e5668..b179efd 100644
           --- a/src/SMServer/shared/SMServer-Bridging-Header.h
           +++ b/src/SMServer/shared/SMServer-Bridging-Header.h
-          @@ -4,6 +4,8 @@
+          @@ -4,6 +4,9 @@
            #import <Foundation/Foundation.h>
            #import "PrivateHeaders.h"
            #import "../ios/Sender.h"
+          +extern int IMIValidURL(const char * _Nonnull address);
           +extern int IMIStart(void);
           +extern void IMIRebind(void);
            #else
@@ -406,6 +449,36 @@ jobs:
            	var server_port: Int = UserDefaults.standard.object(forKey: "port") as? Int ?? 8741
            	var socket_port: Int = UserDefaults.standard.object(forKey: "socket_port") as? Int ?? 8740
            	var password: String = UserDefaults.standard.object(forKey: "password") as? String ?? "toor"
+          diff --git a/tunnel/address_test.go b/tunnel/address_test.go
+          new file mode 100644
+          index 0000000..b9c5f21
+          --- /dev/null
+          +++ b/tunnel/address_test.go
+          @@ -0,0 +1,24 @@
+          +package main
+          +
+          +import (
+          +	"strings"
+          +	"testing"
+          +)
+          +
+          +func TestAddress(t *testing.T) {
+          +	k := strings.Repeat("a", 64)
+          +	for _, a := range []string{"wss://imi.rest/tunnel", "wss://relay.example:8443/custom", "wss://[::1]:443/"} {
+          +		key, url, ok := parseFlag(k + "\n" + a)
+          +		if !ok || key != k || url != a {
+          +			t.Fatal(a)
+          +		}
+          +	}
+          +	if _, url, ok := parseFlag(k); !ok || url != "wss://imi.rest/tunnel" {
+          +		t.Fatal("legacy")
+          +	}
+          +	for _, a := range []string{"", "ws://host", "https://host", "wss://", "wss://user@host", "wss://host:0", "wss://host:65536", "wss://host/#frag", "wss://host/?token=x", "wss://host/\nx", "wss://host/ a"} {
+          +		if _, _, ok := parseFlag(k + "\n" + a); ok {
+          +			t.Fatal(a)
+          +		}
+          +	}
+          +}
           diff --git a/tunnel/client.go b/tunnel/client.go
           new file mode 100644
           index 0000000..5e86245
@@ -457,10 +530,10 @@ jobs:
           +}
           diff --git a/tunnel/export.go b/tunnel/export.go
           new file mode 100644
-          index 0000000..7159ce5
+          index 0000000..037756f
           --- /dev/null
           +++ b/tunnel/export.go
-          @@ -0,0 +1,117 @@
+          @@ -0,0 +1,150 @@
           +package main
           +
           +import "C"
@@ -469,7 +542,9 @@ jobs:
           +	"encoding/hex"
           +	"fmt"
           +	"net"
+          +	"net/url"
           +	"os"
+          +	"strconv"
           +	"strings"
           +	"sync/atomic"
           +	"time"
@@ -482,7 +557,37 @@ jobs:
           +var reset = make(chan struct{}, 1)
           +var state atomic.Value
           +
-          +func daemon(key string) {
+          +func validURL(a string) bool {
+          +	u, e := url.Parse(a)
+          +	if len(a) > 2048 || e != nil || u.Scheme != "wss" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(a, "?# \\") || strings.HasSuffix(u.Host, ":") {
+          +		return false
+          +	}
+          +	if p := u.Port(); p != "" {
+          +		n, e := strconv.ParseUint(p, 10, 16)
+          +		if e != nil || n == 0 {
+          +			return false
+          +		}
+          +	}
+          +	return true
+          +}
+          +func parseFlag(raw string) (string, string, bool) {
+          +	key, a, found := strings.Cut(raw, "\n")
+          +	if !found {
+          +		a = endpoint
+          +	}
+          +	_, e := hex.DecodeString(key)
+          +	return key, a, len(key) == 64 && e == nil && validURL(a)
+          +}
+          +
+          +//export IMIValidURL
+          +func IMIValidURL(a *C.char) C.int {
+          +	if validURL(C.GoString(a)) {
+          +		return 1
+          +	}
+          +	return 0
+          +}
+          +
+          +func daemon(key, endpoint string) {
           +	delay := time.Second
           +	for {
           +		ctx, cancel := context.WithCancel(context.Background())
@@ -522,18 +627,19 @@ jobs:
           +//export IMIStart
           +func IMIStart() C.int {
           +	st, e := os.Lstat(flag)
-          +	if e != nil || !st.Mode().IsRegular() || st.Size() != 64 || st.Mode().Perm()&0077 != 0 {
+          +	if e != nil || !st.Mode().IsRegular() || st.Size() > 2113 || st.Mode().Perm()&0077 != 0 {
           +		return 0
           +	}
           +	b, e := os.ReadFile(flag)
           +	if e != nil {
           +		return 0
           +	}
-          +	if _, e = hex.DecodeString(string(b)); e != nil {
+          +	key, address, ok := parseFlag(string(b))
+          +	if !ok {
           +		return 0
           +	}
           +	state.Store("正在启动")
-          +	go daemon(string(b))
+          +	go daemon(key, address)
           +	go func() {
           +		var ports string
           +		for i := 0; ; i++ {
