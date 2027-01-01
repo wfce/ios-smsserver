@@ -1,0 +1,1174 @@
+name: SMServer SE2 WireGuard Auto Scan
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: 5e7be259573f9f8ac29cd7cc44685054684b7cac
+      - name: Apply embedded SE2 integration
+        run: |
+          set -euo pipefail
+          git apply --whitespace=nowarn - <<'END_PATCH'
+          diff --git a/package/DEBIAN/control b/package/DEBIAN/control
+          index 187f43c..dec2ee4 100644
+          --- a/package/DEBIAN/control
+          +++ b/package/DEBIAN/control
+          @@ -1,7 +1,7 @@
+           Package: com.ianwelker.smserver
+           Depends: openssl, com.janshai.libsmserver (>= 0.9.3)
+           Name: SMServer
+          -Version: 0.9.4
+          +Version: 0.9.7
+           Architecture: iphoneos-arm64
+           Description: Send texts from your browser!
+           Maintainer: June Welker <junewelker@gmail.com>
+          diff --git a/package/DEBIAN/postinst b/package/DEBIAN/postinst
+          index 1941752..01148fa 100755
+          --- a/package/DEBIAN/postinst
+          +++ b/package/DEBIAN/postinst
+          @@ -41,4 +41,15 @@ log "event=ipc_dir_ready path=${ipc_dir}"
+           [ -d /var/jb/var/tmp/com.ianwelker.smserver ] || mkdir -p /var/jb/var/tmp/com.ianwelker.smserver
+           uicache -p "${dir}" || log "event=uicache_failed"
+           log "event=app_registered"
+          +mkdir -p "$ipc_dir/wg-run"
+          +chown mobile:mobile "$ipc_dir/wg-run"
+          +chmod 700 "$ipc_dir/wg-run"
+          +name=rest.imi.smserver
+          +plist=/var/jb/Library/LaunchDaemons/$name.plist
+          +mkdir -p /var/jb/Library/LaunchDaemons
+          +cp "/var/jb/usr/share/imi/$name.plist" "$plist"
+          +chown root:wheel "$plist"
+          +chmod 644 "$plist"
+          +launchctl bootout "system/$name" 2>/dev/null || true
+          +launchctl bootstrap system "$plist" || launchctl load "$plist"
+           exit 0
+          diff --git a/package/DEBIAN/prerm b/package/DEBIAN/prerm
+          new file mode 100755
+          index 0000000..8c8347c
+          --- /dev/null
+          +++ b/package/DEBIAN/prerm
+          @@ -0,0 +1,10 @@
+          +#!/var/jb/bin/sh
+          +if [ "$1" = upgrade ]; then
+          +  export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+          +  launchctl bootout system/rest.imi.smserver 2>/dev/null || true
+          +else
+          +  /var/jb/usr/bin/imi-wg off || true
+          +  /var/jb/bin/launchctl bootout system/rest.imi.smserver 2>/dev/null || launchctl bootout system/rest.imi.smserver 2>/dev/null || true
+          +  rm -f /var/jb/Library/LaunchDaemons/rest.imi.smserver.plist
+          +fi
+          +exit 0
+          diff --git a/package/build-rootless.sh b/package/build-rootless.sh
+          index a530dfb..77c040a 100755
+          --- a/package/build-rootless.sh
+          +++ b/package/build-rootless.sh
+          @@ -47,6 +47,17 @@ if [ ! -d "${ROOTDIR}/src/Pods" ]; then
+           	(cd "${ROOTDIR}/src" && pod install)
+           fi
+           
+          +require go
+          +export IMI_ARCHIVE="${WORK_DIR}/libimiwg.a"
+          +(
+          + cd "${ROOTDIR}/tunnel"
+          + export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
+          + export CC="$(xcrun --sdk iphoneos -f clang)"
+          + export CGO_CFLAGS="-isysroot $(xcrun --sdk iphoneos --show-sdk-path) -arch arm64 -miphoneos-version-min=15.0"
+          + export CGO_LDFLAGS="${CGO_CFLAGS}"
+          + go build -mod=readonly -trimpath -buildmode=c-archive -o "$IMI_ARCHIVE" .
+          + xcrun lipo -verify_arch arm64 "$IMI_ARCHIVE"
+          +)
+           ARCHIVE="${WORK_DIR}/SMServer.xcarchive"
+           log "event=app_build_start archive=${ARCHIVE}"
+           (cd "${ROOTDIR}/src" && xcodebuild archive \
+          @@ -55,6 +66,8 @@ log "event=app_build_start archive=${ARCHIVE}"
+           	-configuration Release \
+           	-archivePath "${ARCHIVE}" \
+           	-destination "generic/platform=iOS" \
+          +	STRIP_INSTALLED_PRODUCT=NO IMI_WG_LIB="$IMI_ARCHIVE" \
+          +	SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) IMI_WG_BUILD' \
+           	ARCHS="arm64" \
+           	EXCLUDED_ARCHS="arm64e" \
+           	ONLY_ACTIVE_ARCH=NO \
+          @@ -65,6 +78,8 @@ log "event=app_build_start archive=${ARCHIVE}"
+           	-quiet)
+           APP_SRC="${ARCHIVE}/Products/Applications/SMServer.app"
+           [ -d "${APP_SRC}" ] || { log "event=app_missing path=${APP_SRC}"; exit 1; }
+          +xcrun nm "${APP_SRC}/SMServer" > "${WORK_DIR}/symbols"
+          +grep -E ' _IMIStart$' "${WORK_DIR}/symbols"
+           log "event=app_build_done"
+           
+           STAGE="${WORK_DIR}/stage"
+          @@ -91,5 +106,8 @@ done
+           ldid -S"${ROOTDIR}/src/app.entitlements" "${APP}/SMServer"
+           log "event=signed path=${APP#${STAGE}}/SMServer entitlements=app.entitlements"
+           
+          +mkdir -p "$STAGE/var/jb/usr/bin" "$STAGE/var/jb/usr/share/imi"
+          +install -m755 "$ROOTDIR/package/imi-wg" "$STAGE/var/jb/usr/bin/imi-wg"
+          +install -m644 "$ROOTDIR/package/rest.imi.smserver.plist" "$STAGE/var/jb/usr/share/imi/"
+           APP_DEB="$(python3 -I "${ROOTDIR}/package/mkdeb.py" --root "${STAGE}" --debian "${ROOTDIR}/package/DEBIAN" --out-dir "${OUT_DIR}")"
+           log "event=done tweak_deb=${OUT_DIR}/$(basename "${TWEAK_DEB}") app_deb=${APP_DEB}"
+          diff --git a/package/imi-wg b/package/imi-wg
+          new file mode 100755
+          index 0000000..c7582eb
+          --- /dev/null
+          +++ b/package/imi-wg
+          @@ -0,0 +1,26 @@
+          +#!/var/jb/bin/sh
+          +set -eu
+          +export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          +[ "$(id -u)" = 0 ] || { echo 'Run as root'; exit 1; }
+          +name=rest.imi.smserver
+          +dir=/var/mobile/Library/SMServer
+          +plist=/var/jb/Library/LaunchDaemons/$name.plist
+          +case "${1:-status}" in
+          + on)
+          +   [ -s "$dir/wg.conf" ] && [ ! -L "$dir/wg.conf" ] || { echo "Missing $dir/wg.conf"; exit 1; }
+          +   chmod 600 "$dir/wg.conf"
+          +   chown mobile:mobile "$dir/wg.conf"
+          +   touch "$dir/wg-run/enabled"
+          +   mkdir -p /var/jb/Library/LaunchDaemons
+          +   cp "/var/jb/usr/share/imi/$name.plist" "$plist"
+          +   chown root:wheel "$plist"
+          +   chmod 644 "$plist"
+          +   launchctl bootout "system/$name" 2>/dev/null || true
+          +   launchctl bootstrap system "$plist"
+          +   ;;
+          + off)
+          +   rm -f "$dir/wg-run/enabled" "$dir/wg.conf.online"
+          +   ;;
+          + status) launchctl print "system/$name" ;;
+          + *) echo "imi-wg on|off|status"; exit 1 ;;
+          +esac
+          diff --git a/package/rest.imi.smserver.plist b/package/rest.imi.smserver.plist
+          new file mode 100644
+          index 0000000..b5611e5
+          --- /dev/null
+          +++ b/package/rest.imi.smserver.plist
+          @@ -0,0 +1,34 @@
+          +<?xml version="1.0" encoding="UTF-8"?>
+          +<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          +<plist version="1.0">
+          +<dict>
+          +	<key>EnvironmentVariables</key>
+          +	<dict>
+          +		<key>GOMAXPROCS</key>
+          +		<string>2</string>
+          +		<key>HOME</key>
+          +		<string>/var/mobile</string>
+          +		<key>IMI_WG</key>
+          +		<string>1</string>
+          +	</dict>
+          +	<key>GroupName</key>
+          +	<string>mobile</string>
+          +	<key>KeepAlive</key>
+          +    <dict><key>SuccessfulExit</key><false/></dict>
+          +    <key>QueueDirectories</key>
+          +    <array><string>/var/mobile/Library/SMServer/wg-run</string></array>
+          +	<key>Label</key>
+          +	<string>rest.imi.smserver</string>
+          +	<key>ProgramArguments</key>
+          +	<array>
+          +		<string>/var/jb/Applications/SMServer.app/SMServer</string>
+          +		<string>-b</string>
+          +	</array>
+          +	<key>RunAtLoad</key>
+          +	<true/>
+          +	<key>ThrottleInterval</key>
+          +	<integer>20</integer>
+          +	<key>UserName</key>
+          +	<string>mobile</string>
+          +</dict>
+          +</plist>
+          diff --git a/src/SMServer.xcodeproj/project.pbxproj b/src/SMServer.xcodeproj/project.pbxproj
+          index 029e5a9..ddcf7ed 100644
+          --- a/src/SMServer.xcodeproj/project.pbxproj
+          +++ b/src/SMServer.xcodeproj/project.pbxproj
+          @@ -687,6 +687,7 @@
+           				MARKETING_VERSION = 0.7.0;
+           				ONLY_ACTIVE_ARCH = YES;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -760,6 +761,7 @@
+           				MARKETING_VERSION = 0.7.0;
+           				ONLY_ACTIVE_ARCH = YES;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -951,6 +953,7 @@
+           				MARKETING_VERSION = 0.9.4;
+           				ONLY_ACTIVE_ARCH = NO;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -1024,6 +1027,7 @@
+           				LINKER_DISPLAYS_MANGLED_NAMES = NO;
+           				MARKETING_VERSION = 0.9.4;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -1100,6 +1104,7 @@
+           				MARKETING_VERSION = 0.9.4;
+           				ONLY_ACTIVE_ARCH = NO;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -1171,6 +1176,7 @@
+           				LLVM_LTO = YES;
+           				MARKETING_VERSION = 0.9.4;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          diff --git a/src/SMServer/ios/ContentView.swift b/src/SMServer/ios/ContentView.swift
+          index 88daebb..221854b 100644
+          --- a/src/SMServer/ios/ContentView.swift
+          +++ b/src/SMServer/ios/ContentView.swift
+          @@ -148,7 +148,7 @@ final class ServerController: ObservableObject {
+           		refreshNetwork()
+           		refreshStatus()
+           
+          -		if settings.start_on_load {
+          +		if settings.start_on_load && !EmbeddedWG.enabled {
+           			if canStart {
+           				Const.log("event=ui.server.autostart port=\(settings.server_port)")
+           				start()
+          @@ -167,6 +167,7 @@ final class ServerController: ObservableObject {
+           	}
+           
+           	func start() {
+          +        guard !EmbeddedWG.enabled else { lastError = "内置 WireGuard 已启用，请在设置中管理。"; return }
+           		guard !isBusy else { return }
+           		guard !isRunning else {
+           			refreshStatus()
+          diff --git a/src/SMServer/ios/SettingsView.swift b/src/SMServer/ios/SettingsView.swift
+          index e4e7603..6c86737 100644
+          --- a/src/SMServer/ios/SettingsView.swift
+          +++ b/src/SMServer/ios/SettingsView.swift
+          @@ -1,5 +1,129 @@
+           import SwiftUI
+           import UIKit
+          +import UniformTypeIdentifiers
+          +
+          +enum EmbeddedWG {
+          +    static let file = "/var/mobile/Library/SMServer/wg.conf"
+          +    static var enabled: Bool { FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") }
+          +}
+          +
+          +#if IMI_WG_BUILD
+          +private struct TunnelPanel: View {
+          +    @ObservedObject private var controller = ServerController.shared
+          +    @State private var picking = false
+          +    @State private var enabled = EmbeddedWG.enabled
+          +    @State private var configured = FileManager.default.fileExists(atPath: EmbeddedWG.file)
+          +    @State private var notice = ""
+          +    private let fm = FileManager.default
+          +    private let file = EmbeddedWG.file
+          +
+          +    @State private var choices: [String] = []
+          +    @State private var scanning = false
+          +
+          +    private func loadCandidate(_ path: String) {
+          +        guard !EmbeddedWG.enabled, let ptr = path.withCString({ IMICandidate($0) }) else {
+          +            notice = "文件已变化，请重新扫描。"; return
+          +        }
+          +        defer { free(ptr) }
+          +        save(Data(bytes: ptr, count: strlen(ptr)))
+          +    }
+          +
+          +    private func discover() {
+          +        guard !scanning, !EmbeddedWG.enabled, !configured, !picking else { return }
+          +        scanning = true
+          +        DispatchQueue.global(qos: .utility).async {
+          +            var found: [String] = []
+          +            if let ptr = IMIScan() {
+          +                defer { free(ptr) }
+          +                found = (try? JSONDecoder().decode([String].self, from: Data(bytes: ptr, count: strlen(ptr)))) ?? []
+          +            }
+          +            let paths = found
+          +            DispatchQueue.main.async {
+          +                scanning = false
+          +                guard !configured, !EmbeddedWG.enabled, !fm.fileExists(atPath: file), !picking else { return }
+          +                choices = paths
+          +                if paths.count == 1 {
+          +                    loadCandidate(paths[0])
+          +                } else {
+          +                    notice = paths.isEmpty ? "未找到可用配置。若保存在 iCloud 或其他目录，请手动导入 .conf。" : "找到多份有效配置，请选择一份。"
+          +                }
+          +            }
+          +        }
+          +    }
+          +
+          +    private func save(_ data: Data) {
+          +        guard !EmbeddedWG.enabled, data.count <= 16384, !data.contains(0),
+          +              let raw = String(data: data, encoding: .utf8),
+          +              raw.withCString({ IMIValidate($0) }) == 1 else {
+          +            notice = "配置无效。请选择 SE2 的单节点 .conf 文件，服务器地址须为 IPv4:端口。"
+          +            return
+          +        }
+          +        let temp = file + "." + UUID().uuidString
+          +        defer { try? fm.removeItem(atPath: temp) }
+          +        do {
+          +            try data.write(to: URL(fileURLWithPath: temp), options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+          +            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp)
+          +            guard rename(temp, file) == 0 else { throw CocoaError(.fileWriteUnknown) }
+          +            configured = true
+          +            notice = "配置已保存。请关闭原 WireGuard 隧道及按需连接，再开启下方开关。"
+          +        } catch { notice = "保存失败，请检查存储权限。" }
+          +    }
+          +
+          +    private func change(_ on: Bool) {
+          +        let flag = "/var/mobile/Library/SMServer/wg-run/enabled"
+          +        do {
+          +            if on {
+          +                guard !controller.isBusy, !controller.isRunning else { notice = "请先在首页停止普通服务。"; return }
+          +                try? fm.removeItem(atPath: file + ".online")
+          +                try Data([1]).write(to: URL(fileURLWithPath: flag), options: .atomic)
+          +            } else {
+          +                try fm.removeItem(atPath: flag)
+          +            }
+          +            enabled = on
+          +            notice = on ? "" : "已请求停止，几秒后可切回普通模式。"
+          +        } catch { notice = "无法更新开关，请检查安装状态。" }
+          +    }
+          +
+          +    var body: some View {
+          +        Section(header: Text("内置 WireGuard")) {
+          +            if !configured && !enabled {
+          +                ForEach(choices, id: \.self) { path in
+          +                    Button(URL(fileURLWithPath: path).lastPathComponent + " · " + URL(fileURLWithPath: path).deletingLastPathComponent().lastPathComponent) {
+          +                        loadCandidate(path)
+          +                    }
+          +                }
+          +                Button(scanning ? "正在扫描…" : "重新扫描") { discover() }.disabled(scanning)
+          +            }
+          +            Button(configured ? "更换配置文件" : "导入 .conf 文件") { picking = true }
+          +                .disabled(enabled || scanning)
+          +                .onAppear { discover() }
+          +                .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in discover() }
+          +                .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
+          +                    do {
+          +                        let url = try result.get()
+          +                        let scoped = url.startAccessingSecurityScopedResource()
+          +                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+          +                        guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= 16384 else {
+          +                            notice = "请选择单个 .conf 文件，不是 ZIP 压缩包。"; return
+          +                        }
+          +                        save(try Data(contentsOf: url))
+          +                    } catch { notice = "未读取文件，原配置未变。" }
+          +                }
+          +            Toggle("仅转发 SMServer", isOn: Binding(get: { enabled }, set: change))
+          +                .disabled(!configured && !enabled)
+          +            if enabled {
+          +                TimelineView(.periodic(from: Date(), by: 3)) { context in
+          +                    let attrs = try? fm.attributesOfItem(atPath: file + ".online")
+          +                    let date = attrs?[.modificationDate] as? Date ?? Date.distantPast
+          +                    Text(context.date.timeIntervalSince(date) < 10 ? "近期握手成功" : "等待握手，请检查网络和配置")
+          +                }
+          +            }
+          +            Text(notice.isEmpty ? "仅 HTTPS 8741 和 WebSocket 8740，不占用系统 VPN。启用前请停止普通服务和原隧道。" : notice)
+          +                .font(.footnote).foregroundColor(.secondary)
+          +        }
+          +    }
+          +}
+          +#endif
+           
+           struct SettingsView: View {
+           	@Environment(\.dismiss) private var dismiss
+          @@ -23,7 +147,10 @@ struct SettingsView: View {
+           	var body: some View {
+           		NavigationView {
+           			Form {
+          -				loadingSection
+          +                #if IMI_WG_BUILD
+          +                TunnelPanel()
+          +                #endif
+          +                loadingSection
+           				themeSection
+           				webInterfaceSection
+           				apiSection
+          diff --git a/src/SMServer/ios/entry.swift b/src/SMServer/ios/entry.swift
+          index 1b1aa02..77f1891 100644
+          --- a/src/SMServer/ios/entry.swift
+          +++ b/src/SMServer/ios/entry.swift
+          @@ -1,11 +1,14 @@
+           import Foundation
+           import UIKit
+          +import Network
+           
+           @main
+           struct MainApp {
+          +    static let monitor = NWPathMonitor()
+           	static func main() throws {
+           		if CommandLine.argc > 1 {
+          -			MainApp.setUpSignalHandlers()
+          +			if Settings.tunnelOnly && !FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") { exit(0) }
+          +            MainApp.setUpSignalHandlers()
+           
+           			var token: Int32 = 0
+           			memorystatus_control(UInt32(5), getpid(), 500, &token, 0)
+          @@ -18,7 +21,17 @@ struct MainApp {
+           				exit(0)
+           			}
+           
+          -			guard let ip_address = Const.getWiFiAddress() else {
+          +			if Settings.tunnelOnly {
+          +                sets.server_port = 8741
+          +                sets.socket_port = 8740
+          +                sets.reload_on_network_change = false
+          +                sets.run_remote = false
+          +                sets.require_authentication = true
+          +                sets.api_token_enabled = true
+          +                sets.is_secure = true
+          +                sets.run_web_interface = false
+          +            }
+          +            guard let ip_address = (Settings.tunnelOnly ? "127.0.0.1" : Const.getWiFiAddress()) else {
+           				print("Sorry, it appears you aren't connected to the internet. Please connect and try again")
+           				exit(1)
+           			}
+          @@ -29,6 +42,19 @@ struct MainApp {
+           			let success = server.startServers()
+           
+           			if success.0 {
+          +                if Settings.tunnelOnly {
+          +                    #if IMI_WG_BUILD
+          +                    let profile = "/var/mobile/Library/SMServer/wg.conf"
+          +                    try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: profile)
+          +                    guard IMIStart() == 1 else { exit(2) }
+          +                    monitor.pathUpdateHandler = { path in
+          +                        if path.status == .satisfied { IMIRebind() }
+          +                    }
+          +                    monitor.start(queue: DispatchQueue(label: "imi.path"))
+          +                    #else
+          +                    exit(2)
+          +                    #endif
+          +                }
+           				print("\(Const.col)34m==>\(Const.col)0m Success!\(Const.col)1m")
+           				if sets.cli_background {
+           					print("\(Const.col)0mServer will now run in the background until you kill it")
+          diff --git a/src/SMServer/shared/SMServer-Bridging-Header.h b/src/SMServer/shared/SMServer-Bridging-Header.h
+          index b6e5668..31ad0cc 100644
+          --- a/src/SMServer/shared/SMServer-Bridging-Header.h
+          +++ b/src/SMServer/shared/SMServer-Bridging-Header.h
+          @@ -4,6 +4,11 @@
+           #import <Foundation/Foundation.h>
+           #import "PrivateHeaders.h"
+           #import "../ios/Sender.h"
+          +extern int IMIValidate(const char *profile);
+          +extern char * _Nullable IMIScan(void);
+          +extern char * _Nullable IMICandidate(const char * _Nonnull path);
+          +extern int IMIStart(void);
+          +extern void IMIRebind(void);
+           #else
+           #import "../mac/Sender.m"
+           #endif
+          diff --git a/src/SMServer/shared/ServerDelegate.swift b/src/SMServer/shared/ServerDelegate.swift
+          index e38872a..a4ac103 100644
+          --- a/src/SMServer/shared/ServerDelegate.swift
+          +++ b/src/SMServer/shared/ServerDelegate.swift
+          @@ -360,7 +360,8 @@ class ServerDelegate {
+           			connectRemote(attempt: 0)
+           		}
+           
+          -		_ = server.startListening(nil, portNumber: UInt(settings.server_port))
+          +		_ = server.startListening(nil, portNumber: UInt(settings.server_port), interface: Settings.tunnelOnly ? "127.0.0.1" : nil)
+          +        if Settings.tunnelOnly && !server.isListening { exit(2) }
+           		socket.startServer(port: settings.socket_port)
+           
+           		self.did_start = true
+          @@ -524,6 +525,12 @@ class ServerDelegate {
+           	}
+           
+           	static func authenticate(ip: String, token: String?) -> APIAuth {
+          +        if Settings.tunnelOnly {
+          +            guard let token = token, !token.isEmpty, Settings.constantTimeEquals(token, Settings.shared().api_token) else {
+          +                return APIAuth(method: .none, token: nil, expiresAt: nil)
+          +            }
+          +            return APIAuth(method: .apiToken, token: token, expiresAt: nil)
+          +        }
+           		let settings = Settings.shared()
+           
+           		if !settings.require_authentication {
+          diff --git a/src/SMServer/shared/Settings.swift b/src/SMServer/shared/Settings.swift
+          index 77c39ce..4017c4f 100644
+          --- a/src/SMServer/shared/Settings.swift
+          +++ b/src/SMServer/shared/Settings.swift
+          @@ -1,6 +1,7 @@
+           import Foundation
+           
+           class Settings {
+          +    static let tunnelOnly = ProcessInfo.processInfo.environment["IMI_WG"] == "1"
+           	var server_port: Int = UserDefaults.standard.object(forKey: "port") as? Int ?? 8741
+           	var socket_port: Int = UserDefaults.standard.object(forKey: "socket_port") as? Int ?? 8740
+           	var password: String = UserDefaults.standard.object(forKey: "password") as? String ?? "toor"
+          diff --git a/src/SMServer/shared/SocketDelegate.swift b/src/SMServer/shared/SocketDelegate.swift
+          index c498f8e..9e97c5e 100644
+          --- a/src/SMServer/shared/SocketDelegate.swift
+          +++ b/src/SMServer/shared/SocketDelegate.swift
+          @@ -18,7 +18,8 @@ class SocketDelegate : ServerWebSocketDelegate {
+           		   let identity = CertificateIdentity(p12URL: identity_url, passphrase: settings.cert_pass) {
+           			self.server = Server(identity: identity, caCertificates: [cert])
+           		} else {
+          -			if settings.is_secure {
+          +			if Settings.tunnelOnly { exit(2) }
+          +            if settings.is_secure {
+           				Const.log("event=socket.tls.unavailable fallback=plain", warning: true)
+           			}
+           			self.server = Server()
+          @@ -27,10 +28,11 @@ class SocketDelegate : ServerWebSocketDelegate {
+           		server?.webSocketDelegate = self
+           
+           		do {
+          -			try server?.start(port: port)
+          +			try server?.start(port: port, interface: Settings.tunnelOnly ? "127.0.0.1" : nil)
+           			Const.log("event=socket.started port=\(port) secure=\(settings.is_secure)")
+           		} catch {
+          -			Const.log("event=socket.start.failed port=\(port) error=\(error)", warning: true)
+          +			if Settings.tunnelOnly { exit(2) }
+          +            Const.log("event=socket.start.failed port=\(port) error=\(error)", warning: true)
+           		}
+           	}
+           
+          diff --git a/tunnel/export.go b/tunnel/export.go
+          new file mode 100644
+          index 0000000..34bdfb3
+          --- /dev/null
+          +++ b/tunnel/export.go
+          @@ -0,0 +1,121 @@
+          +//go:build cgo
+          +
+          +package main
+          +
+          +import "C"
+          +import (
+          +	"golang.zx2c4.com/wireguard/device"
+          +	"net"
+          +	"os"
+          +	"strconv"
+          +	"strings"
+          +	"sync"
+          +	"time"
+          +)
+          +
+          +var active *device.Device
+          +var mu sync.Mutex
+          +
+          +const profile = "/var/mobile/Library/SMServer/wg.conf"
+          +
+          +func recent(state string, now int64) bool {
+          +	for _, l := range strings.Split(state, "\n") {
+          +		if s, ok := strings.CutPrefix(l, "last_handshake_time_sec="); ok {
+          +			ts, e := strconv.ParseInt(s, 10, 64)
+          +			return e == nil && ts > 0 && now >= ts && now-ts < 180
+          +		}
+          +	}
+          +	return false
+          +}
+          +func validProfile(s string) bool {
+          +	if len(s) > 16384 || strings.IndexByte(s, 0) >= 0 {
+          +		return false
+          +	}
+          +	_, err := parse(s)
+          +	return err == nil
+          +}
+          +
+          +//export IMIValidate
+          +func IMIValidate(s *C.char) C.int {
+          +	if validProfile(C.GoString(s)) {
+          +		return 1
+          +	}
+          +	return 0
+          +}
+          +
+          +//export IMIStart
+          +func IMIStart() C.int {
+          +	mu.Lock()
+          +	defer mu.Unlock()
+          +	if active != nil {
+          +		return 1
+          +	}
+          +	st, e := os.Lstat(profile)
+          +	if e != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0077 != 0 || st.Size() > 16384 {
+          +		return 0
+          +	}
+          +	flag, err := os.Stat("/var/mobile/Library/SMServer/wg-run/enabled")
+          +	if err != nil {
+          +		return 0
+          +	}
+          +	raw, e := os.ReadFile(profile)
+          +	if e != nil {
+          +		return 0
+          +	}
+          +	config, e := parse(string(raw))
+          +	if e != nil {
+          +		return 0
+          +	}
+          +	d, n, e := start(local, config)
+          +	if e != nil {
+          +		return 0
+          +	}
+          +	if forward(n, 8740) != nil || forward(n, 8741) != nil {
+          +		d.Close()
+          +		return 0
+          +	}
+          +	active = d
+          +	go func() {
+          +		for range time.Tick(3 * time.Second) {
+          +			next, err := os.Stat("/var/mobile/Library/SMServer/wg-run/enabled")
+          +			if err == nil && !os.SameFile(flag, next) {
+          +				os.Exit(2)
+          +			}
+          +			if os.IsNotExist(err) {
+          +				os.Remove(profile + ".online")
+          +				os.Exit(0)
+          +			}
+          +			state, err := d.IpcGet()
+          +			if err == nil && recent(state, time.Now().Unix()) {
+          +				os.WriteFile(profile+".online", []byte("1"), 0600)
+          +			} else {
+          +				os.Remove(profile + ".online")
+          +			}
+          +		}
+          +	}()
+          +	go func() {
+          +		for range time.Tick(30 * time.Second) {
+          +			for _, p := range []string{"8740", "8741"} {
+          +				c, e := net.DialTimeout("tcp4", "127.0.0.1:"+p, 3*time.Second)
+          +				if e != nil {
+          +					os.Exit(2)
+          +				}
+          +				c.Close()
+          +			}
+          +		}
+          +	}()
+          +	return 1
+          +}
+          +
+          +//export IMIRebind
+          +func IMIRebind() {
+          +	mu.Lock()
+          +	defer mu.Unlock()
+          +	if active == nil {
+          +		return
+          +	}
+          +	if active.BindUpdate() != nil {
+          +		os.Exit(2)
+          +	}
+          +	active.SendKeepalivesToPeersWithCurrentKeypair()
+          +}
+          diff --git a/tunnel/go.mod b/tunnel/go.mod
+          new file mode 100644
+          index 0000000..aeebe87
+          --- /dev/null
+          +++ b/tunnel/go.mod
+          @@ -0,0 +1,15 @@
+          +module imi/tunnel
+          +
+          +go 1.23.1
+          +
+          +require golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
+          +
+          +require (
+          +	github.com/google/btree v1.1.2 // indirect
+          +	golang.org/x/crypto v0.37.0 // indirect
+          +	golang.org/x/net v0.39.0 // indirect
+          +	golang.org/x/sys v0.32.0 // indirect
+          +	golang.org/x/time v0.7.0 // indirect
+          +	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
+          +	gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c // indirect
+          +)
+          diff --git a/tunnel/go.sum b/tunnel/go.sum
+          new file mode 100644
+          index 0000000..b012574
+          --- /dev/null
+          +++ b/tunnel/go.sum
+          @@ -0,0 +1,16 @@
+          +github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=
+          +github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
+          +golang.org/x/crypto v0.37.0 h1:kJNSjF/Xp7kU0iB2Z+9viTPMW4EqqsrywMXLJOOsXSE=
+          +golang.org/x/crypto v0.37.0/go.mod h1:vg+k43peMZ0pUMhYmVAWysMK35e6ioLh3wB8ZCAfbVc=
+          +golang.org/x/net v0.39.0 h1:ZCu7HMWDxpXpaiKdhzIfaltL9Lp31x/3fCP11bc6/fY=
+          +golang.org/x/net v0.39.0/go.mod h1:X7NRbYVEA+ewNkCNyJ513WmMdQ3BineSwVtN2zD/d+E=
+          +golang.org/x/sys v0.32.0 h1:s77OFDvIQeibCmezSnk/q6iAfkdiQaJi4VzroCFrN20=
+          +golang.org/x/sys v0.32.0/go.mod h1:BJP2sWEmIv4KK5OTEluFJCKSidICx8ciO85XgH3Ak8k=
+          +golang.org/x/time v0.7.0 h1:ntUhktv3OPE6TgYxXWv9vKvUSJyIFJlyohwbkEwPrKQ=
+          +golang.org/x/time v0.7.0/go.mod h1:3BpzKBy/shNhVucY/MWOyx10tF3SFh9QdLuxbVysPQM=
+          +golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 h1:B82qJJgjvYKsXS9jeunTOisW56dUokqW/FOteYJJ/yg=
+          +golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2/go.mod h1:deeaetjYA+DHMHg+sMSMI58GrEteJUUzzw7en6TJQcI=
+          +golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee h1:hByBPN/P/BVzJ591rJfvNhdoL94vmBtRbnVw77QJL20=
+          +golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee/go.mod h1:rpwXGsirqLqN2L0JDJQlwOboGHmptD5ZD6T2VmcqhTw=
+          +gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c h1:m/r7OM+Y2Ty1sgBQ7Qb27VgIMBW8ZZhT4gLnUyDIhzI=
+          +gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c/go.mod h1:3r5CMtNQMKIvBlrmM9xWUNamjKBYPOWyXOjmg5Kts3g=
+          diff --git a/tunnel/main.go b/tunnel/main.go
+          new file mode 100644
+          index 0000000..1e54486
+          --- /dev/null
+          +++ b/tunnel/main.go
+          @@ -0,0 +1,136 @@
+          +package main
+          +
+          +import (
+          +	"encoding/base64"
+          +	"errors"
+          +	"fmt"
+          +	"golang.zx2c4.com/wireguard/conn"
+          +	"golang.zx2c4.com/wireguard/device"
+          +	"golang.zx2c4.com/wireguard/tun/netstack"
+          +	"io"
+          +	"net"
+          +	"net/netip"
+          +	"strings"
+          +	"time"
+          +)
+          +
+          +var local = netip.MustParseAddr("10.238.79.2")
+          +var peer = netip.MustParseAddr("10.238.79.1")
+          +var invalid = errors.New("invalid SE2 profile")
+          +
+          +func parse(raw string) (string, error) {
+          +	section := ""
+          +	vals := map[string]string{}
+          +	for _, line := range strings.Split(raw, "\n") {
+          +		line = strings.TrimSpace(strings.SplitN(line, "#", 2)[0])
+          +		if line == "" {
+          +			continue
+          +		}
+          +		if line == "[Interface]" && section == "" || line == "[Peer]" && section == "[Interface]" {
+          +			section = line
+          +			continue
+          +		}
+          +		k, v, ok := strings.Cut(line, "=")
+          +		k = strings.TrimSpace(k)
+          +		v = strings.TrimSpace(v)
+          +		if !ok || v == "" || vals[k] != "" {
+          +			return "", invalid
+          +		}
+          +		switch k {
+          +		case "PrivateKey", "Address":
+          +			if section != "[Interface]" {
+          +				return "", invalid
+          +			}
+          +		case "PublicKey", "PresharedKey", "Endpoint":
+          +			if section != "[Peer]" {
+          +				return "", invalid
+          +			}
+          +		case "DNS", "MTU", "ListenPort", "AllowedIPs", "PersistentKeepalive":
+          +			continue
+          +		default:
+          +			return "", invalid
+          +		}
+          +		vals[k] = v
+          +	}
+          +	addr, _, _ := strings.Cut(vals["Address"], ",")
+          +	if addr != "10.238.79.2/32" && addr != "10.238.79.2/24" && addr != local.String() {
+          +		return "", invalid
+          +	}
+          +	ep, e := netip.ParseAddrPort(vals["Endpoint"])
+          +	if e != nil || !ep.Addr().Is4() || ep.Port() == 0 {
+          +		return "", invalid
+          +	}
+          +	out := ""
+          +	for _, k := range []string{"PrivateKey", "PublicKey", "PresharedKey"} {
+          +		if k == "PresharedKey" && vals[k] == "" {
+          +			continue
+          +		}
+          +		key, e := base64.StdEncoding.DecodeString(vals[k])
+          +		if e != nil || len(key) != 32 {
+          +			return "", invalid
+          +		}
+          +		out += fmt.Sprintf("%s=%x\n", map[string]string{"PrivateKey": "private_key", "PublicKey": "public_key", "PresharedKey": "preshared_key"}[k], key)
+          +	}
+          +	return out + fmt.Sprintf("endpoint=%s\nallowed_ip=%s/32\npersistent_keepalive_interval=25\n", ep, peer), nil
+          +}
+          +func start(ip netip.Addr, config string) (*device.Device, *netstack.Net, error) {
+          +	tun, n, e := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1280)
+          +	if e != nil {
+          +		return nil, nil, e
+          +	}
+          +	d := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
+          +	if e = d.IpcSet(config); e == nil {
+          +		e = d.Up()
+          +	}
+          +	if e != nil {
+          +		d.Close()
+          +		return nil, nil, invalid
+          +	}
+          +	return d, n, nil
+          +}
+          +func forward(n *netstack.Net, p uint16) error {
+          +	if p != 8740 && p != 8741 {
+          +		return invalid
+          +	}
+          +	l, e := n.ListenTCPAddrPort(netip.AddrPortFrom(local, p))
+          +	if e != nil {
+          +		return e
+          +	}
+          +	slots := make(chan struct{}, 24)
+          +	go func() {
+          +		defer l.Close()
+          +		for {
+          +			c, e := l.Accept()
+          +			if e != nil {
+          +				return
+          +			}
+          +			host, _, _ := net.SplitHostPort(c.RemoteAddr().String())
+          +			if host != peer.String() {
+          +				c.Close()
+          +				continue
+          +			}
+          +			select {
+          +			case slots <- struct{}{}:
+          +			default:
+          +				c.Close()
+          +				continue
+          +			}
+          +			go func(in net.Conn) {
+          +				defer func() { <-slots }()
+          +				defer in.Close()
+          +				out, e := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", p), 3*time.Second)
+          +				if e != nil {
+          +					return
+          +				}
+          +				defer out.Close()
+          +				done := make(chan struct{}, 2)
+          +				pump := func(a, b net.Conn) { io.Copy(a, b); done <- struct{}{} }
+          +				go pump(in, out)
+          +				go pump(out, in)
+          +				<-done
+          +			}(c)
+          +		}
+          +	}()
+          +	return nil
+          +}
+          +func main() {}
+          diff --git a/tunnel/main_test.go b/tunnel/main_test.go
+          new file mode 100644
+          index 0000000..c3c85dc
+          --- /dev/null
+          +++ b/tunnel/main_test.go
+          @@ -0,0 +1,88 @@
+          +package main
+          +
+          +import (
+          +	"crypto/ecdh"
+          +	"crypto/rand"
+          +	"encoding/base64"
+          +	"fmt"
+          +	"io"
+          +	"net"
+          +	"net/netip"
+          +	"strings"
+          +	"testing"
+          +	"time"
+          +)
+          +
+          +func TestPair(t *testing.T) {
+          +	a, _ := ecdh.X25519().GenerateKey(rand.Reader)
+          +	b, _ := ecdh.X25519().GenerateKey(rand.Reader)
+          +	enc := base64.StdEncoding.EncodeToString
+          +	cfg := "[Interface]\nPrivateKey = " + enc(a.Bytes()) + "\nAddress = 10.238.79.2/32\n[Peer]\nPublicKey = " + enc(b.PublicKey().Bytes()) + "\nEndpoint = 127.0.0.1:51820\nAllowedIPs = 0.0.0.0/0"
+          +	if _, e := parse(cfg + "\n[Peer]"); e == nil {
+          +		t.Fatal("extra peer")
+          +	}
+          +	conf, e := parse(cfg)
+          +	if e != nil || strings.Contains(conf, "0.0.0.0/0") {
+          +		t.Fatal("policy")
+          +	}
+          +	server, sn, e := start(peer, fmt.Sprintf("private_key=%x\nlisten_port=0\npublic_key=%x\nallowed_ip=%s/32\n", b.Bytes(), a.PublicKey().Bytes(), local))
+          +	if e != nil {
+          +		t.Fatal(e)
+          +	}
+          +	defer server.Close()
+          +	info, _ := server.IpcGet()
+          +	port := strings.Split(strings.Split(info, "listen_port=")[1], "\n")[0]
+          +	phone, pn, e := start(local, strings.Replace(conf, "51820\n", port+"\n", 1))
+          +	if e != nil {
+          +		t.Fatal(e)
+          +	}
+          +	defer phone.Close()
+          +	deadline := time.Now().Add(10 * time.Second)
+          +	for {
+          +		state, _ := phone.IpcGet()
+          +		if strings.Contains(state, "last_handshake_time_sec=") && !strings.Contains(state, "last_handshake_time_sec=0\n") {
+          +			break
+          +		}
+          +		if time.Now().After(deadline) {
+          +			t.Fatal("handshake timeout")
+          +		}
+          +		time.Sleep(50 * time.Millisecond)
+          +	}
+          +	for _, p := range []uint16{8740, 8741} {
+          +		l, e := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", p))
+          +		if e != nil {
+          +			t.Fatal(e)
+          +		}
+          +		defer l.Close()
+          +		go func() {
+          +			c, e := l.Accept()
+          +			if e == nil {
+          +				defer c.Close()
+          +				io.Copy(c, c)
+          +			}
+          +		}()
+          +		if e = forward(pn, p); e != nil {
+          +			t.Fatal(e)
+          +		}
+          +		if e = phone.BindUpdate(); e != nil {
+          +			t.Fatal(e)
+          +		}
+          +		phone.SendKeepalivesToPeersWithCurrentKeypair()
+          +		time.Sleep(time.Millisecond * 150)
+          +		c, e := sn.DialTCPAddrPort(netip.AddrPortFrom(local, p))
+          +		if e != nil {
+          +			t.Fatal(e)
+          +		}
+          +		c.SetDeadline(time.Now().Add(3 * time.Second))
+          +		c.Write([]byte("ping"))
+          +		v := make([]byte, 4)
+          +		_, e = io.ReadFull(c, v)
+          +		c.Close()
+          +		if e != nil || string(v) != "ping" {
+          +			t.Fatal("relay", e)
+          +		}
+          +	}
+          +	if forward(pn, 22) == nil {
+          +		t.Fatal("unexpected port")
+          +	}
+          +}
+          diff --git a/tunnel/scan.go b/tunnel/scan.go
+          new file mode 100644
+          index 0000000..7812059
+          --- /dev/null
+          +++ b/tunnel/scan.go
+          @@ -0,0 +1,83 @@
+          +//go:build cgo
+          +
+          +package main
+          +
+          +import "C"
+          +import (
+          +	"encoding/json"
+          +	"io"
+          +	"os"
+          +	"path/filepath"
+          +	"strings"
+          +	"syscall"
+          +	"unicode/utf8"
+          +)
+          +
+          +func readCandidate(dir, name string) string {
+          +	if filepath.Base(name) != name || strings.HasPrefix(name, ".") || !strings.EqualFold(filepath.Ext(name), ".conf") {
+          +		return ""
+          +	}
+          +	path := filepath.Join(dir, name)
+          +	st, e := os.Lstat(path)
+          +	if e != nil || !st.Mode().IsRegular() || st.Size() > 16384 {
+          +		return ""
+          +	}
+          +	f, e := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+          +	if e != nil {
+          +		return ""
+          +	}
+          +	defer f.Close()
+          +	info, e := f.Stat()
+          +	if e != nil || !os.SameFile(st, info) {
+          +		return ""
+          +	}
+          +	b, e := io.ReadAll(io.LimitReader(f, 16385))
+          +	if e != nil || len(b) > 16384 || !utf8.Valid(b) {
+          +		return ""
+          +	}
+          +	raw := strings.TrimPrefix(string(b), "\ufeff")
+          +	if !validProfile(raw) {
+          +		return ""
+          +	}
+          +	return raw
+          +}
+          +func scan(dir string) []string {
+          +	var names []string
+          +	entries, _ := os.ReadDir(dir)
+          +	for _, v := range entries {
+          +		if v.Type().IsRegular() && readCandidate(dir, v.Name()) != "" {
+          +			names = append(names, v.Name())
+          +		}
+          +	}
+          +	return names
+          +}
+          +
+          +var folders = []string{"/var/mobile/Library/SMServer", "/var/mobile/Downloads", "/var/mobile/Documents/Downloads"}
+          +
+          +//export IMIScan
+          +func IMIScan() *C.char {
+          +	paths := []string{}
+          +	for _, dir := range folders {
+          +		for _, name := range scan(dir) {
+          +			p := filepath.Join(dir, name)
+          +			if p != profile {
+          +				paths = append(paths, p)
+          +			}
+          +		}
+          +	}
+          +	b, _ := json.Marshal(paths)
+          +	return C.CString(string(b))
+          +}
+          +
+          +//export IMICandidate
+          +func IMICandidate(path *C.char) *C.char {
+          +	p := C.GoString(path)
+          +	for _, d := range folders {
+          +		if p == filepath.Join(d, filepath.Base(p)) && p != profile {
+          +			if v := readCandidate(d, filepath.Base(p)); v != "" {
+          +				return C.CString(v)
+          +			}
+          +		}
+          +	}
+          +	return nil
+          +}
+          diff --git a/tunnel/scan_test.go b/tunnel/scan_test.go
+          new file mode 100644
+          index 0000000..007b49d
+          --- /dev/null
+          +++ b/tunnel/scan_test.go
+          @@ -0,0 +1,37 @@
+          +package main
+          +
+          +import (
+          +	"crypto/rand"
+          +	"encoding/base64"
+          +	"os"
+          +	"path/filepath"
+          +	"testing"
+          +)
+          +
+          +func TestScan(t *testing.T) {
+          +	d := t.TempDir()
+          +	key := func() string { b := make([]byte, 32); rand.Read(b); return base64.StdEncoding.EncodeToString(b) }
+          +	cfg := "\ufeff[Interface]\nPrivateKey = " + key() + "\nAddress = 10.238.79.2/32\n[Peer]\nPublicKey = " + key() + "\nEndpoint = 192.0.2.1:51820"
+          +	write := func(n, s string) {
+          +		if e := os.WriteFile(filepath.Join(d, n), []byte(s), 0600); e != nil {
+          +			t.Fatal(e)
+          +		}
+          +	}
+          +	write("a.CONF", cfg)
+          +	write("bad.conf", "invalid")
+          +	write("test.txt", cfg)
+          +	write("large.conf", cfg+string(make([]byte, 17000)))
+          +	if e := os.Symlink(filepath.Join(d, "a.CONF"), filepath.Join(d, "link.conf")); e != nil {
+          +		t.Fatal(e)
+          +	}
+          +	if got := scan(d); len(got) != 1 || got[0] != "a.CONF" {
+          +		t.Fatal(got)
+          +	}
+          +	write("b.conf", cfg)
+          +	if len(scan(d)) != 2 {
+          +		t.Fatal("choices")
+          +	}
+          +	if readCandidate(d, "../a.CONF") != "" {
+          +		t.Fatal("traversal")
+          +	}
+          +}
+          diff --git a/tunnel/settings_test.go b/tunnel/settings_test.go
+          new file mode 100644
+          index 0000000..dfdc946
+          --- /dev/null
+          +++ b/tunnel/settings_test.go
+          @@ -0,0 +1,12 @@
+          +package main
+          +
+          +import "testing"
+          +
+          +func TestSettings(t *testing.T) {
+          +	if recent("last_handshake_time_sec=0\n", 100) || recent("last_handshake_time_sec=100\n", 300) || !recent("last_handshake_time_sec=100\n", 110) {
+          +		t.Fatal("handshake")
+          +	}
+          +	if validProfile("bad") {
+          +		t.Fatal("invalid")
+          +	}
+          +}
+          END_PATCH
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: tunnel/go.sum
+      - name: Verify isolated WireGuard relay
+        working-directory: tunnel
+        run: go test -timeout 45s .
+      - name: Check preinstalled tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          pod --version
+          openssl version
+          python3 --version
+      - name: Download and verify Intel ldid
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/sign-tools"
+          mkdir -p "$dir"
+          cd "$dir"
+          curl -fsSL --retry 2 --max-time 45 https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64 -o ldid
+          echo 'd15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6  ldid' | shasum -a 256 -c -
+          chmod 755 ldid
+          otool -L ./ldid
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Test signing a temporary executable
+        run: |
+          set -eu
+          command -v ldid
+          printf 'int main(void){return 0;}\n' | xcrun clang -x c - -o "$RUNNER_TEMP/probe"
+          ldid -S "$RUNNER_TEMP/probe"
+      - name: Fetch Theos
+        timeout-minutes: 8
+        run: |
+          git clone --depth 1 --recursive --jobs 4 https://github.com/theos/theos.git "$HOME/theos"
+          git -C "$HOME/theos" rev-parse HEAD
+          test -d "$HOME/theos/makefiles"
+      - name: Install app pods
+        timeout-minutes: 8
+        working-directory: src
+        run: |
+          if [ ! -d Pods ]; then pod install; fi
+      - name: Build rootless debs
+        run: |
+          export THEOS="$HOME/theos"
+          bash package/build-rootless.sh
+      - name: Verify packages
+        run: |
+          set -euo pipefail
+          cd package/out
+          packages=(*.deb)
+          test "${#packages[@]}" -eq 2
+          for deb in "${packages[@]}"; do
+            ar -t "$deb" | grep -Fx debian-binary
+            ar -t "$deb" | grep -E '^data\.tar'
+          done
+          shasum -a 256 ./*.deb > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: smserver-rootless-debs
+          path: |
+            package/out/*.deb
+            package/out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
