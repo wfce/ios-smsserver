@@ -1,0 +1,1778 @@
+name: SMServer SE2 WSS Relay 0.10.3 Dual Keepalive + Native Voice
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: 5e7be259573f9f8ac29cd7cc44685054684b7cac
+      - name: Apply embedded SE2 integration
+        run: |
+          set -euo pipefail
+          git apply --whitespace=nowarn - <<'END_PATCH'
+          diff --git a/package/DEBIAN/control b/package/DEBIAN/control
+          index 187f43c..49bb3c5 100644
+          --- a/package/DEBIAN/control
+          +++ b/package/DEBIAN/control
+          @@ -1,7 +1,7 @@
+           Package: com.ianwelker.smserver
+           Depends: openssl, com.janshai.libsmserver (>= 0.9.3)
+           Name: SMServer
+          -Version: 0.9.4
+          +Version: 0.10.3
+           Architecture: iphoneos-arm64
+           Description: Send texts from your browser!
+           Maintainer: June Welker <junewelker@gmail.com>
+          diff --git a/package/DEBIAN/postinst b/package/DEBIAN/postinst
+          index 1941752..02738b4 100755
+          --- a/package/DEBIAN/postinst
+          +++ b/package/DEBIAN/postinst
+          @@ -34,6 +34,7 @@ if [ "${identity_valid}" -ne 1 ]; then
+             log "event=cert_generated"
+           fi
+           chmod 0644 "${dir}/cert.der" "${dir}/identity.pfx" "${dir}/smserver_cert_pass.txt"
+          +[ ! -L "$ipc_dir" ] && [ ! -L "$ipc_dir/wg-run" ] && [ ! -L "$ipc_dir/main-run" ] || exit 1
+           mkdir -p "${ipc_dir}"
+           chown mobile:mobile "${ipc_dir}"
+           chmod 0700 "${ipc_dir}"
+          @@ -41,4 +42,31 @@ log "event=ipc_dir_ready path=${ipc_dir}"
+           [ -d /var/jb/var/tmp/com.ianwelker.smserver ] || mkdir -p /var/jb/var/tmp/com.ianwelker.smserver
+           uicache -p "${dir}" || log "event=uicache_failed"
+           log "event=app_registered"
+          +mkdir -p "$ipc_dir/wg-run"
+          +chown mobile:mobile "$ipc_dir/wg-run"
+          +chmod 700 "$ipc_dir/wg-run"
+          +mkdir -p "$ipc_dir/main-run"
+          +chown mobile:mobile "$ipc_dir/main-run"
+          +chmod 700 "$ipc_dir/main-run"
+          +rm -f "$ipc_dir/wss.status" "$ipc_dir/main.status"
+          +flag="$ipc_dir/wg-run/enabled"
+          +if [ -L "$flag" ]; then
+          +  rm -f "$flag"
+          +elif [ -f "$flag" ]; then
+          +  size=$(wc -c < "$flag")
+          +  if [ "$size" -ge 64 ] && [ "$size" -le 2113 ] && LC_ALL=C grep -Eq '^[0-9a-fA-F]{64}$' "$flag"; then
+          +    mkdir -p "$ipc_dir/main-run/enabled"
+          +  else
+          +    rm -f "$flag"
+          +  fi
+          +fi
+          +mkdir -p /var/jb/Library/LaunchDaemons
+          +for name in rest.imi.main rest.imi.smserver; do
+          +  plist=/var/jb/Library/LaunchDaemons/$name.plist
+          +  launchctl bootout "system/$name" 2>/dev/null || true
+          +  cp "/var/jb/usr/share/imi/$name.plist" "$plist"
+          +  chown root:wheel "$plist"
+          +  chmod 644 "$plist"
+          +  launchctl bootstrap system "$plist" || launchctl load "$plist"
+          +done
+           exit 0
+          diff --git a/package/DEBIAN/prerm b/package/DEBIAN/prerm
+          new file mode 100755
+          index 0000000..13225b1
+          --- /dev/null
+          +++ b/package/DEBIAN/prerm
+          @@ -0,0 +1,12 @@
+          +#!/var/jb/bin/sh
+          +export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+          +for name in rest.imi.main rest.imi.smserver; do
+          +  launchctl bootout "system/$name" 2>/dev/null || true
+          +  rm -f "/var/jb/Library/LaunchDaemons/$name.plist"
+          +done
+          +if [ "$1" != upgrade ]; then
+          +  /var/jb/usr/bin/imi-wg off || true
+          +  rmdir /var/mobile/Library/SMServer/main-run/enabled 2>/dev/null || true
+          +  rm -f /var/mobile/Library/SMServer/main.status
+          +fi
+          +exit 0
+          diff --git a/package/build-rootless.sh b/package/build-rootless.sh
+          index a530dfb..cc358db 100755
+          --- a/package/build-rootless.sh
+          +++ b/package/build-rootless.sh
+          @@ -47,6 +47,17 @@ if [ ! -d "${ROOTDIR}/src/Pods" ]; then
+           	(cd "${ROOTDIR}/src" && pod install)
+           fi
+           
+          +require go
+          +export IMI_ARCHIVE="${WORK_DIR}/libimiwg.a"
+          +(
+          + cd "${ROOTDIR}/tunnel"
+          + export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
+          + export CC="$(xcrun --sdk iphoneos -f clang)"
+          + export CGO_CFLAGS="-isysroot $(xcrun --sdk iphoneos --show-sdk-path) -arch arm64 -miphoneos-version-min=15.0"
+          + export CGO_LDFLAGS="${CGO_CFLAGS}"
+          + go build -mod=readonly -trimpath -buildmode=c-archive -o "$IMI_ARCHIVE" .
+          + xcrun lipo "$IMI_ARCHIVE" -verify_arch arm64
+          +)
+           ARCHIVE="${WORK_DIR}/SMServer.xcarchive"
+           log "event=app_build_start archive=${ARCHIVE}"
+           (cd "${ROOTDIR}/src" && xcodebuild archive \
+          @@ -55,6 +66,8 @@ log "event=app_build_start archive=${ARCHIVE}"
+           	-configuration Release \
+           	-archivePath "${ARCHIVE}" \
+           	-destination "generic/platform=iOS" \
+          +	STRIP_INSTALLED_PRODUCT=NO IMI_WG_LIB="$IMI_ARCHIVE" \
+          +	SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) IMI_WG_BUILD' \
+           	ARCHS="arm64" \
+           	EXCLUDED_ARCHS="arm64e" \
+           	ONLY_ACTIVE_ARCH=NO \
+          @@ -65,6 +78,8 @@ log "event=app_build_start archive=${ARCHIVE}"
+           	-quiet)
+           APP_SRC="${ARCHIVE}/Products/Applications/SMServer.app"
+           [ -d "${APP_SRC}" ] || { log "event=app_missing path=${APP_SRC}"; exit 1; }
+          +xcrun nm "${APP_SRC}/SMServer" > "${WORK_DIR}/symbols"
+          +grep -E ' _IMIStart$' "${WORK_DIR}/symbols"
+           log "event=app_build_done"
+           
+           STAGE="${WORK_DIR}/stage"
+          @@ -91,5 +106,9 @@ done
+           ldid -S"${ROOTDIR}/src/app.entitlements" "${APP}/SMServer"
+           log "event=signed path=${APP#${STAGE}}/SMServer entitlements=app.entitlements"
+           
+          +mkdir -p "$STAGE/var/jb/usr/bin" "$STAGE/var/jb/usr/share/imi"
+          +install -m755 "$ROOTDIR/package/imi-wg" "$STAGE/var/jb/usr/bin/imi-wg"
+          +python3 -I "$ROOTDIR/package/check-daemons.py"
+          +install -m644 "$ROOTDIR/package/rest.imi.main.plist" "$ROOTDIR/package/rest.imi.smserver.plist" "$STAGE/var/jb/usr/share/imi/"
+           APP_DEB="$(python3 -I "${ROOTDIR}/package/mkdeb.py" --root "${STAGE}" --debian "${ROOTDIR}/package/DEBIAN" --out-dir "${OUT_DIR}")"
+           log "event=done tweak_deb=${OUT_DIR}/$(basename "${TWEAK_DEB}") app_deb=${APP_DEB}"
+          diff --git a/package/check-daemons.py b/package/check-daemons.py
+          new file mode 100644
+          index 0000000..e2e3938
+          --- /dev/null
+          +++ b/package/check-daemons.py
+          @@ -0,0 +1,14 @@
+          +import pathlib, plistlib
+          +root = pathlib.Path(__file__).resolve().parent
+          +for label, env, folder in [('rest.imi.main','IMI_MAIN','main-run'),('rest.imi.smserver','IMI_WG','wg-run')]:
+          +    name = label + '.plist'
+          +    d = plistlib.loads((root/name).read_bytes())
+          +    assert d['Label']==label and d['UserName']=='mobile'
+          +    assert d['EnvironmentVariables'][env]=='1'
+          +    assert d['ProgramArguments']==['/var/jb/Applications/SMServer.app/SMServer','-b']
+          +    assert d['RunAtLoad'] and d['KeepAlive']['SuccessfulExit'] is False
+          +    assert d['QueueDirectories']==['/var/mobile/Library/SMServer/'+folder]
+          +    assert name in (root/'build-rootless.sh').read_text()
+          +    for script in ['postinst','prerm']:
+          +        assert label in (root/'DEBIAN'/script).read_text()
+          +print('dual launchd contracts OK')
+          diff --git a/package/imi-wg b/package/imi-wg
+          new file mode 100755
+          index 0000000..59d2657
+          --- /dev/null
+          +++ b/package/imi-wg
+          @@ -0,0 +1,14 @@
+          +#!/var/jb/bin/sh
+          +set -eu
+          +export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          +[ "$(id -u)" = 0 ] || { echo 'Run as root'; exit 1; }
+          +name=rest.imi.smserver
+          +dir=/var/mobile/Library/SMServer
+          +plist=/var/jb/Library/LaunchDaemons/$name.plist
+          +case "${1:-status}" in
+          + off)
+          +   rm -f "$dir/wg-run/enabled" "$dir/wss.status"
+          +   ;;
+          + status) launchctl print "system/$name" ;;
+          + *) echo "imi-wg off|status"; exit 1 ;;
+          +esac
+          diff --git a/package/rest.imi.main.plist b/package/rest.imi.main.plist
+          new file mode 100644
+          index 0000000..5ee9c04
+          --- /dev/null
+          +++ b/package/rest.imi.main.plist
+          @@ -0,0 +1,34 @@
+          +<?xml version="1.0" encoding="UTF-8"?>
+          +<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          +<plist version="1.0">
+          +<dict>
+          +	<key>EnvironmentVariables</key>
+          +	<dict>
+          +		<key>GOMAXPROCS</key>
+          +		<string>2</string>
+          +		<key>HOME</key>
+          +		<string>/var/mobile</string>
+          +		<key>IMI_MAIN</key>
+          +		<string>1</string>
+          +	</dict>
+          +	<key>GroupName</key>
+          +	<string>mobile</string>
+          +	<key>KeepAlive</key>
+          +    <dict><key>SuccessfulExit</key><false/></dict>
+          +    <key>QueueDirectories</key>
+          +    <array><string>/var/mobile/Library/SMServer/main-run</string></array>
+          +	<key>Label</key>
+          +	<string>rest.imi.main</string>
+          +	<key>ProgramArguments</key>
+          +	<array>
+          +		<string>/var/jb/Applications/SMServer.app/SMServer</string>
+          +		<string>-b</string>
+          +	</array>
+          +	<key>RunAtLoad</key>
+          +	<true/>
+          +	<key>ThrottleInterval</key>
+          +	<integer>10</integer>
+          +	<key>UserName</key>
+          +	<string>mobile</string>
+          +</dict>
+          +</plist>
+          \ No newline at end of file
+          diff --git a/package/rest.imi.smserver.plist b/package/rest.imi.smserver.plist
+          new file mode 100644
+          index 0000000..b5611e5
+          --- /dev/null
+          +++ b/package/rest.imi.smserver.plist
+          @@ -0,0 +1,34 @@
+          +<?xml version="1.0" encoding="UTF-8"?>
+          +<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          +<plist version="1.0">
+          +<dict>
+          +	<key>EnvironmentVariables</key>
+          +	<dict>
+          +		<key>GOMAXPROCS</key>
+          +		<string>2</string>
+          +		<key>HOME</key>
+          +		<string>/var/mobile</string>
+          +		<key>IMI_WG</key>
+          +		<string>1</string>
+          +	</dict>
+          +	<key>GroupName</key>
+          +	<string>mobile</string>
+          +	<key>KeepAlive</key>
+          +    <dict><key>SuccessfulExit</key><false/></dict>
+          +    <key>QueueDirectories</key>
+          +    <array><string>/var/mobile/Library/SMServer/wg-run</string></array>
+          +	<key>Label</key>
+          +	<string>rest.imi.smserver</string>
+          +	<key>ProgramArguments</key>
+          +	<array>
+          +		<string>/var/jb/Applications/SMServer.app/SMServer</string>
+          +		<string>-b</string>
+          +	</array>
+          +	<key>RunAtLoad</key>
+          +	<true/>
+          +	<key>ThrottleInterval</key>
+          +	<integer>20</integer>
+          +	<key>UserName</key>
+          +	<string>mobile</string>
+          +</dict>
+          +</plist>
+          diff --git a/src/SMServer.xcodeproj/project.pbxproj b/src/SMServer.xcodeproj/project.pbxproj
+          index 029e5a9..dff8071 100644
+          --- a/src/SMServer.xcodeproj/project.pbxproj
+          +++ b/src/SMServer.xcodeproj/project.pbxproj
+          @@ -687,6 +687,11 @@
+           				MARKETING_VERSION = 0.7.0;
+           				ONLY_ACTIVE_ARCH = YES;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -760,6 +765,11 @@
+           				MARKETING_VERSION = 0.7.0;
+           				ONLY_ACTIVE_ARCH = YES;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -951,6 +961,11 @@
+           				MARKETING_VERSION = 0.9.4;
+           				ONLY_ACTIVE_ARCH = NO;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -1024,6 +1039,11 @@
+           				LINKER_DISPLAYS_MANGLED_NAMES = NO;
+           				MARKETING_VERSION = 0.9.4;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -1100,6 +1120,11 @@
+           				MARKETING_VERSION = 0.9.4;
+           				ONLY_ACTIVE_ARCH = NO;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -1171,6 +1196,11 @@
+           				LLVM_LTO = YES;
+           				MARKETING_VERSION = 0.9.4;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          diff --git a/src/SMServer/ios/ContentView.swift b/src/SMServer/ios/ContentView.swift
+          index 88daebb..a93f066 100644
+          --- a/src/SMServer/ios/ContentView.swift
+          +++ b/src/SMServer/ios/ContentView.swift
+          @@ -148,7 +148,7 @@ final class ServerController: ObservableObject {
+           		refreshNetwork()
+           		refreshStatus()
+           
+          -		if settings.start_on_load {
+          +		if settings.start_on_load && !MainService.enabled {
+           			if canStart {
+           				Const.log("event=ui.server.autostart port=\(settings.server_port)")
+           				start()
+          @@ -167,6 +167,10 @@ final class ServerController: ObservableObject {
+           	}
+           
+           	func start() {
+          +        guard !MainService.enabled, MainService.snapshot() == nil else {
+          +            lastError = "后台守护正在管理服务，请在设置中查看"
+          +            return
+          +        }
+           		guard !isBusy else { return }
+           		guard !isRunning else {
+           			refreshStatus()
+          @@ -202,6 +206,10 @@ final class ServerController: ObservableObject {
+           	}
+           
+           	func stop() {
+          +        guard !MainService.enabled else {
+          +            lastError = "请先在设置中关闭 WSS 和主服务保活"
+          +            return
+          +        }
+           		guard !isBusy, isRunning else { return }
+           
+           		isBusy = true
+          @@ -253,7 +261,9 @@ final class ServerController: ObservableObject {
+           	}
+           
+           	func refreshStatus() {
+          -		let running = server.isRunning()
+          +		let managed = MainService.enabled
+          +        let snapshot = managed ? MainService.snapshot() : nil
+          +        let running = managed ? snapshot != nil : server.isRunning()
+           
+           		if running != isRunning {
+           			isRunning = running
+          @@ -263,12 +273,12 @@ final class ServerController: ObservableObject {
+           		syncRemoteError()
+           
+           		if running {
+          -			let started = server.started_at ?? startedAt ?? Date()
+          +			let started = snapshot?.0 ?? server.started_at ?? startedAt ?? Date()
+           			if started != startedAt {
+           				startedAt = started
+           			}
+           
+          -			let clients = server.connectedClientCount()
+          +			let clients = snapshot?.1 ?? server.connectedClientCount()
+           			if clients != clientCount {
+           				clientCount = clients
+           			}
+          @@ -290,7 +300,7 @@ final class ServerController: ObservableObject {
+           				uptimeText = ""
+           			}
+           
+          -			stopTimers()
+          +			if managed { startTimers() } else { stopTimers() }
+           		}
+           	}
+           
+          @@ -730,7 +740,7 @@ struct ContentView: View {
+           						} else {
+           							Image(systemName: controller.isRunning ? "stop.fill" : "play.fill")
+           						}
+          -						Text(controller.isRunning ? "Stop server" : "Start server")
+          +						Text(MainService.enabled ? (controller.isRunning ? "后台守护中" : "等待后台守护") : (controller.isRunning ? "Stop server" : "Start server"))
+           							.fontWeight(.semibold)
+           					}
+           					.frame(maxWidth: .infinity)
+          @@ -739,7 +749,7 @@ struct ContentView: View {
+           				.buttonStyle(.borderedProminent)
+           				.controlSize(.large)
+           				.tint(controller.isRunning ? .red : .green)
+          -				.disabled(controller.isBusy || (!controller.isRunning && !controller.canStart))
+          +				.disabled(MainService.enabled || controller.isBusy || (!controller.isRunning && !controller.canStart))
+           			}
+           			.padding(.vertical, 8)
+           		}
+          diff --git a/src/SMServer/ios/SettingsView.swift b/src/SMServer/ios/SettingsView.swift
+          index e4e7603..80ae213 100644
+          --- a/src/SMServer/ios/SettingsView.swift
+          +++ b/src/SMServer/ios/SettingsView.swift
+          @@ -1,5 +1,118 @@
+           import SwiftUI
+           import UIKit
+          +import CryptoKit
+          +#if IMI_WG_BUILD
+          +private struct TunnelPanel: View {
+          +    @ObservedObject private var controller = ServerController.shared
+          +    private static let flag = "/var/mobile/Library/SMServer/wg-run/enabled"
+          +    private let status = "/var/mobile/Library/SMServer/wss.status"
+          +    @State private var enabled = FileManager.default.fileExists(atPath: TunnelPanel.flag)
+          +    @State private var notice = ""
+          +    private static let standard = "wss://imi.rest/tunnel"
+          +    @State private var address = UserDefaults.standard.string(forKey: "imiWSSAddress") ?? TunnelPanel.standard
+          +    @State private var confirm = false
+          +    private var trimmed: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+          +    private func valid() -> Bool {
+          +        guard !trimmed.utf8.contains(0), trimmed.withCString({ IMIValidURL($0) }) == 1 else {
+          +            notice = "请输入有效的 wss:// 地址，不含账号、查询参数或片段。"
+          +            return false
+          +        }
+          +        return true
+          +    }
+          +    private func saveAddress() {
+          +        guard valid() else { return }
+          +        address = trimmed
+          +        UserDefaults.standard.set(address, forKey: "imiWSSAddress")
+          +        notice = "地址已保存"
+          +    }
+          +    private func requestChange(_ on: Bool) {
+          +        if on {
+          +            guard valid() else { return }
+          +            if trimmed != Self.standard { confirm = true; return }
+          +        }
+          +        change(on)
+          +    }
+          +    @State private var managed = MainService.enabled
+          +    private func manage(_ on: Bool) {
+          +        guard !controller.isBusy else { notice = "请等待服务操作完成"; return }
+          +        let fm = FileManager.default
+          +        do {
+          +            if on {
+          +                guard !controller.server.isRunning() else { notice = "请先在首页停止普通服务，再开启保活"; return }
+          +                guard MainService.allowed(Settings.shared()) else { notice = "请启用 TLS、身份验证、API Token，并使用 8741 和 8740"; return }
+          +                try fm.createDirectory(atPath: MainService.flag, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+          +            } else {
+          +                guard !enabled else { notice = "请先关闭 WSS 反向隧道"; return }
+          +                guard rmdir(MainService.flag) == 0 else { throw CocoaError(.fileWriteUnknown) }
+          +            }
+          +            managed = on
+          +            controller.refreshStatus()
+          +            notice = on ? "已启用主服务保活" : "已关闭保活，普通服务可在首页启动"
+          +        } catch { notice = "无法更新守护开关，请检查安装权限" }
+          +    }
+          +    private func change(_ on: Bool) {
+          +        let fm = FileManager.default
+          +        do {
+          +            if on {
+          +                let s = Settings.shared()
+          +                guard controller.isRunning, !controller.isBusy else { notice = "请先启动首页服务"; return }
+          +                guard s.server_port == 8741, s.socket_port == 8740, s.is_secure, s.require_authentication, s.api_token_enabled, !s.api_token.isEmpty else { notice = "请启用 TLS、身份验证和 API Token，端口使用 8741 和 8740"; return }
+          +                let key = SHA256.hash(data: Data(("imi-wss-v1:" + s.api_token).utf8)).map { String(format: "%02x", $0) }.joined()
+          +                let temp = status + UUID().uuidString
+          +                defer { try? fm.removeItem(atPath: temp) }
+          +                try Data((key + "\n" + trimmed).utf8).write(to: URL(fileURLWithPath: temp), options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+          +                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp)
+          +                try? fm.removeItem(atPath: status)
+          +                guard rename(temp, Self.flag) == 0 else { throw CocoaError(.fileWriteUnknown) }
+          +                saveAddress()
+          +            } else { try fm.removeItem(atPath: Self.flag) }
+          +            enabled = on
+          +            notice = ""
+          +        } catch { notice = "开关更新失败，请检查安装权限" }
+          +    }
+          +    var body: some View {
+          +        Section(header: Text("iMi 安全连接")) {
+          +            Group {
+          +                Toggle("主服务自动启动与保活", isOn: Binding(get: { managed }, set: manage))
+          +                if managed {
+          +                    Text(controller.isRunning ? "后台守护运行中，退出应用不影响服务" : "等待守护启动。若持续未启动，请检查越狱状态和服务配置。")
+          +                        .font(.footnote).foregroundColor(.secondary)
+          +                }
+          +                Text("WSS 地址").font(.caption).foregroundColor(.secondary)
+          +            }
+          +            TextField(Self.standard, text: $address)
+          +                .keyboardType(.URL)
+          +                .textInputAutocapitalization(.never)
+          +                .disableAutocorrection(true)
+          +                .disabled(enabled)
+          +                .onChange(of: address) { _ in notice = "" }
+          +            if !enabled {
+          +                Button("保存地址") { saveAddress() }
+          +                Button("恢复默认地址") { address = Self.standard; saveAddress() }
+          +            }
+          +            Toggle("启用 WSS 反向隧道", isOn: Binding(get: { enabled }, set: requestChange))
+          +                .alert("信任此服务器？", isPresented: $confirm) {
+          +                    Button("取消", role: .cancel) {}
+          +                    Button("信任并连接") { change(true) }
+          +                } message: {
+          +                    Text("将向 " + trimmed + " 发送配对凭据，并允许其连接本机 8740 和 8741。仅连接你信任的服务器。")
+          +                }
+          +            Text(controller.isRunning ? "SMServer：运行中" : "SMServer：未运行")
+          +            if enabled {
+          +                TimelineView(.periodic(from: Date(), by: 3)) { context in
+          +                    let attrs = try? FileManager.default.attributesOfItem(atPath: status)
+          +                    let date = attrs?[.modificationDate] as? Date ?? Date.distantPast
+          +                    let message = try? String(contentsOfFile: status, encoding: .utf8)
+          +                    let flagAttrs = try? FileManager.default.attributesOfItem(atPath: Self.flag)
+          +                    let since = flagAttrs?[.modificationDate] as? Date ?? Date.distantPast
+          +                    Text(context.date.timeIntervalSince(date) < 12 ? (message ?? "读取中") : (context.date.timeIntervalSince(since) < 25 ? "正在启动" : "后台进程未响应"))
+          +                }
+          +            }
+          +            Text(notice.isEmpty ? "仅转发本机 8740 和 8741。修改地址前请关闭隧道，首页服务可保持运行。" : notice).font(.footnote).foregroundColor(.secondary)
+          +        }
+          +    }
+          +}
+          +#endif
+           
+           struct SettingsView: View {
+           	@Environment(\.dismiss) private var dismiss
+          @@ -23,7 +136,10 @@ struct SettingsView: View {
+           	var body: some View {
+           		NavigationView {
+           			Form {
+          -				loadingSection
+          +                #if IMI_WG_BUILD
+          +                TunnelPanel()
+          +                #endif
+          +                loadingSection
+           				themeSection
+           				webInterfaceSection
+           				apiSection
+          diff --git a/src/SMServer/ios/entry.swift b/src/SMServer/ios/entry.swift
+          index 1b1aa02..bf6de04 100644
+          --- a/src/SMServer/ios/entry.swift
+          +++ b/src/SMServer/ios/entry.swift
+          @@ -1,8 +1,56 @@
+           import Foundation
+           import UIKit
+          +import Network
+          +
+          +enum MainService {
+          +    static let flag = "/var/mobile/Library/SMServer/main-run/enabled"
+          +    static let status = URL(fileURLWithPath: "/var/mobile/Library/SMServer/main.status")
+          +    static var enabled: Bool { FileManager.default.fileExists(atPath: flag) }
+          +    static func allowed(_ s: Settings) -> Bool {
+          +        s.is_secure && s.require_authentication && s.api_token_enabled &&
+          +        s.api_token.count >= 16 && s.socket_port == 8740 && s.server_port == 8741
+          +    }
+          +    static func snapshot() -> (Date, Int)? {
+          +        guard let data = try? Data(contentsOf: status),
+          +              let values = try? JSONDecoder().decode([Double].self, from: data),
+          +              values.count == 3, abs(Date().timeIntervalSince1970 - values[0]) < 9,
+          +              values[2] >= 0, values[2] < 1000000 else { return nil }
+          +        return (Date(timeIntervalSince1970: values[1]), Int(values[2]))
+          +    }
+          +    private static var watchdog: DispatchSourceTimer?
+          +    static func run() -> Never {
+          +        guard enabled else { exit(0) }
+          +        guard let token = UserDefaults.standard.string(forKey: "api_token"), token.count >= 16 else { exit(1) }
+          +        let settings = Settings.shared()
+          +        guard allowed(settings), settings.api_token == token else { exit(1) }
+          +        settings.override_no_wifi = true
+          +        settings.reload_on_network_change = false
+          +        let server = ServerDelegate()
+          +        guard server.startServers().0 else { exit(1) }
+          +        let started = Date().timeIntervalSince1970
+          +        let timer = DispatchSource.makeTimerSource(queue: .main)
+          +        timer.schedule(deadline: .now(), repeating: .seconds(2))
+          +        timer.setEventHandler {
+          +            if !enabled || !server.isRunning() {
+          +                server.stopServers()
+          +                try? FileManager.default.removeItem(at: status)
+          +                exit(enabled ? 1 : 0)
+          +            }
+          +            let values = [Date().timeIntervalSince1970, started, Double(server.connectedClientCount())]
+          +            if let data = try? JSONEncoder().encode(values) {
+          +                try? data.write(to: status, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+          +            }
+          +        }
+          +        watchdog = timer
+          +        timer.resume()
+          +        dispatchMain()
+          +    }
+          +}
+           
+           @main
+           struct MainApp {
+          +    static let monitor = NWPathMonitor()
+          +    private static var seenPath = false
+           	static func main() throws {
+           		if CommandLine.argc > 1 {
+           			MainApp.setUpSignalHandlers()
+          @@ -10,7 +58,26 @@ struct MainApp {
+           			var token: Int32 = 0
+           			memorystatus_control(UInt32(5), getpid(), 500, &token, 0)
+           
+          -			let sets = Settings.shared()
+          +			if ProcessInfo.processInfo.environment["IMI_MAIN"] == "1" { MainService.run() }
+          +            if Settings.tunnelOnly {
+          +                #if IMI_WG_BUILD
+          +                let file = "/var/mobile/Library/SMServer/wss"
+          +                guard FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") else { exit(0) }
+          +                guard IMIStart() == 1 else {
+          +                    try? Data("启动失败，请检查配置及文件权限".utf8).write(to: URL(fileURLWithPath: file + ".status"), options: .atomic)
+          +                    exit(2)
+          +                }
+          +                monitor.pathUpdateHandler = { path in
+          +                    defer { MainApp.seenPath = true }
+          +                    if MainApp.seenPath && path.status == .satisfied { IMIRebind() }
+          +                }
+          +                monitor.start(queue: DispatchQueue(label: "imi.path"))
+          +                dispatchMain()
+          +                #else
+          +                exit(2)
+          +                #endif
+          +            }
+          +            let sets = Settings.shared()
+           			sets.parseArgs()
+           
+           			guard !sets.show_help else {
+          diff --git a/src/SMServer/shared/SMServer-Bridging-Header.h b/src/SMServer/shared/SMServer-Bridging-Header.h
+          index b6e5668..b179efd 100644
+          --- a/src/SMServer/shared/SMServer-Bridging-Header.h
+          +++ b/src/SMServer/shared/SMServer-Bridging-Header.h
+          @@ -4,6 +4,9 @@
+           #import <Foundation/Foundation.h>
+           #import "PrivateHeaders.h"
+           #import "../ios/Sender.h"
+          +extern int IMIValidURL(const char * _Nonnull address);
+          +extern int IMIStart(void);
+          +extern void IMIRebind(void);
+           #else
+           #import "../mac/Sender.m"
+           #endif
+          diff --git a/src/SMServer/shared/ServerDelegate.swift b/src/SMServer/shared/ServerDelegate.swift
+          index e38872a..de7662b 100644
+          --- a/src/SMServer/shared/ServerDelegate.swift
+          +++ b/src/SMServer/shared/ServerDelegate.swift
+          @@ -524,6 +524,14 @@ class ServerDelegate {
+           	}
+           
+           	static func authenticate(ip: String, token: String?) -> APIAuth {
+          +        if (ip == "127.0.0.1" || ip == "::ffff:127.0.0.1" || ip == "::1") && FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") {
+          +            let current = Settings.shared()
+          +            guard current.is_secure, current.require_authentication, current.api_token_enabled,
+          +                  let token = token, !token.isEmpty, Settings.constantTimeEquals(token, current.api_token) else {
+          +                return APIAuth(method: .none, token: nil, expiresAt: nil)
+          +            }
+          +            return APIAuth(method: .apiToken, token: token, expiresAt: nil)
+          +        }
+           		let settings = Settings.shared()
+           
+           		if !settings.require_authentication {
+          diff --git a/src/SMServer/shared/Settings.swift b/src/SMServer/shared/Settings.swift
+          index 77c39ce..4017c4f 100644
+          --- a/src/SMServer/shared/Settings.swift
+          +++ b/src/SMServer/shared/Settings.swift
+          @@ -1,6 +1,7 @@
+           import Foundation
+           
+           class Settings {
+          +    static let tunnelOnly = ProcessInfo.processInfo.environment["IMI_WG"] == "1"
+           	var server_port: Int = UserDefaults.standard.object(forKey: "port") as? Int ?? 8741
+           	var socket_port: Int = UserDefaults.standard.object(forKey: "socket_port") as? Int ?? 8740
+           	var password: String = UserDefaults.standard.object(forKey: "password") as? String ?? "toor"
+          diff --git a/tunnel/address_test.go b/tunnel/address_test.go
+          new file mode 100644
+          index 0000000..b9c5f21
+          --- /dev/null
+          +++ b/tunnel/address_test.go
+          @@ -0,0 +1,24 @@
+          +package main
+          +
+          +import (
+          +	"strings"
+          +	"testing"
+          +)
+          +
+          +func TestAddress(t *testing.T) {
+          +	k := strings.Repeat("a", 64)
+          +	for _, a := range []string{"wss://imi.rest/tunnel", "wss://relay.example:8443/custom", "wss://[::1]:443/"} {
+          +		key, url, ok := parseFlag(k + "\n" + a)
+          +		if !ok || key != k || url != a {
+          +			t.Fatal(a)
+          +		}
+          +	}
+          +	if _, url, ok := parseFlag(k); !ok || url != "wss://imi.rest/tunnel" {
+          +		t.Fatal("legacy")
+          +	}
+          +	for _, a := range []string{"", "ws://host", "https://host", "wss://", "wss://user@host", "wss://host:0", "wss://host:65536", "wss://host/#frag", "wss://host/?token=x", "wss://host/\nx", "wss://host/ a"} {
+          +		if _, _, ok := parseFlag(k + "\n" + a); ok {
+          +			t.Fatal(a)
+          +		}
+          +	}
+          +}
+          diff --git a/tunnel/client.go b/tunnel/client.go
+          new file mode 100644
+          index 0000000..5e86245
+          --- /dev/null
+          +++ b/tunnel/client.go
+          @@ -0,0 +1,43 @@
+          +package main
+          +
+          +import (
+          +	"context"
+          +	"github.com/coder/websocket"
+          +	"github.com/hashicorp/yamux"
+          +	"net"
+          +	"net/http"
+          +	"time"
+          +)
+          +
+          +func connect(ctx context.Context, url, key string) (*yamux.Session, int, error) {
+          +	d, cancel := context.WithTimeout(ctx, 12*time.Second)
+          +	defer cancel()
+          +	ws, r, e := websocket.Dial(d, url, &websocket.DialOptions{HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, HTTPHeader: http.Header{"Authorization": {"Bearer " + key}}})
+          +	if e != nil {
+          +		if r != nil {
+          +			return nil, r.StatusCode, e
+          +		}
+          +		return nil, 0, e
+          +	}
+          +	s, e := yamux.Server(websocket.NetConn(ctx, ws, websocket.MessageBinary), options())
+          +	if e != nil {
+          +		ws.CloseNow()
+          +	}
+          +	return s, 101, e
+          +}
+          +func accept(s *yamux.Session, dial func(string) (net.Conn, error)) {
+          +	defer s.Close()
+          +	slots := make(chan struct{}, 48)
+          +	for {
+          +		c, e := s.Accept()
+          +		if e != nil {
+          +			return
+          +		}
+          +		select {
+          +		case slots <- struct{}{}:
+          +			go func() { defer func() { <-slots }(); handle(c, dial) }()
+          +		default:
+          +			c.Close()
+          +		}
+          +	}
+          +}
+          diff --git a/tunnel/export.go b/tunnel/export.go
+          new file mode 100644
+          index 0000000..037756f
+          --- /dev/null
+          +++ b/tunnel/export.go
+          @@ -0,0 +1,150 @@
+          +package main
+          +
+          +import "C"
+          +import (
+          +	"context"
+          +	"encoding/hex"
+          +	"fmt"
+          +	"net"
+          +	"net/url"
+          +	"os"
+          +	"strconv"
+          +	"strings"
+          +	"sync/atomic"
+          +	"time"
+          +)
+          +
+          +const flag = "/var/mobile/Library/SMServer/wg-run/enabled"
+          +const status = "/var/mobile/Library/SMServer/wss.status"
+          +const endpoint = "wss://imi.rest/tunnel"
+          +
+          +var reset = make(chan struct{}, 1)
+          +var state atomic.Value
+          +
+          +func validURL(a string) bool {
+          +	u, e := url.Parse(a)
+          +	if len(a) > 2048 || e != nil || u.Scheme != "wss" || u.Hostname() == "" || u.User != nil || strings.ContainsAny(a, "?# \\") || strings.HasSuffix(u.Host, ":") {
+          +		return false
+          +	}
+          +	if p := u.Port(); p != "" {
+          +		n, e := strconv.ParseUint(p, 10, 16)
+          +		if e != nil || n == 0 {
+          +			return false
+          +		}
+          +	}
+          +	return true
+          +}
+          +func parseFlag(raw string) (string, string, bool) {
+          +	key, a, found := strings.Cut(raw, "\n")
+          +	if !found {
+          +		a = endpoint
+          +	}
+          +	_, e := hex.DecodeString(key)
+          +	return key, a, len(key) == 64 && e == nil && validURL(a)
+          +}
+          +
+          +//export IMIValidURL
+          +func IMIValidURL(a *C.char) C.int {
+          +	if validURL(C.GoString(a)) {
+          +		return 1
+          +	}
+          +	return 0
+          +}
+          +
+          +func daemon(key, endpoint string) {
+          +	delay := time.Second
+          +	for {
+          +		ctx, cancel := context.WithCancel(context.Background())
+          +		done := make(chan struct{})
+          +		go func() {
+          +			select {
+          +			case <-reset:
+          +				cancel()
+          +			case <-done:
+          +			}
+          +		}()
+          +		state.Store("正在连接")
+          +		s, code, e := connect(ctx, endpoint, key)
+          +		if e == nil {
+          +			state.Store("已连接")
+          +			delay = time.Second
+          +			accept(s, func(a string) (net.Conn, error) { return net.DialTimeout("tcp4", a, 3*time.Second) })
+          +			state.Store("连接断开，正在重连")
+          +		} else if code == 404 || code == 401 {
+          +			state.Store("配对失败，请核对 API Token")
+          +		} else if code != 0 {
+          +			state.Store(fmt.Sprintf("连接失败 HTTP %d，正在重试", code))
+          +		} else {
+          +			state.Store("网络或 TLS 异常，正在重试")
+          +		}
+          +		close(done)
+          +		cancel()
+          +		select {
+          +		case <-reset:
+          +			delay = time.Second
+          +		case <-time.After(delay):
+          +			delay = min(delay*2, 30*time.Second)
+          +		}
+          +	}
+          +}
+          +
+          +//export IMIStart
+          +func IMIStart() C.int {
+          +	st, e := os.Lstat(flag)
+          +	if e != nil || !st.Mode().IsRegular() || st.Size() > 2113 || st.Mode().Perm()&0077 != 0 {
+          +		return 0
+          +	}
+          +	b, e := os.ReadFile(flag)
+          +	if e != nil {
+          +		return 0
+          +	}
+          +	key, address, ok := parseFlag(string(b))
+          +	if !ok {
+          +		return 0
+          +	}
+          +	state.Store("正在启动")
+          +	go daemon(key, address)
+          +	go func() {
+          +		var ports string
+          +		for i := 0; ; i++ {
+          +			cur, e := os.Lstat(flag)
+          +			if os.IsNotExist(e) {
+          +				os.Remove(status)
+          +				os.Exit(0)
+          +			}
+          +			if e != nil || !os.SameFile(cur, st) {
+          +				os.Exit(2)
+          +			}
+          +			if i%10 == 0 || ports != "本机端口可达" {
+          +				missing := []string{}
+          +				for id := byte(0); id < 2; id++ {
+          +					a := target(id)
+          +					c, e := net.DialTimeout("tcp4", a, time.Second)
+          +					if e != nil {
+          +						missing = append(missing, a[len(a)-4:])
+          +					} else {
+          +						c.Close()
+          +					}
+          +				}
+          +				ports = "本机端口可达"
+          +				if len(missing) > 0 {
+          +					ports = strings.Join(missing, "、") + " 未监听"
+          +				}
+          +			}
+          +			if os.WriteFile(status+".tmp", []byte(state.Load().(string)+" · "+ports), 0600) == nil {
+          +				os.Rename(status+".tmp", status)
+          +			}
+          +			time.Sleep(3 * time.Second)
+          +		}
+          +	}()
+          +	return 1
+          +}
+          +
+          +//export IMIRebind
+          +func IMIRebind() {
+          +	select {
+          +	case reset <- struct{}{}:
+          +	default:
+          +	}
+          +}
+          +func main() {}
+          diff --git a/tunnel/go.mod b/tunnel/go.mod
+          new file mode 100644
+          index 0000000..7699773
+          --- /dev/null
+          +++ b/tunnel/go.mod
+          @@ -0,0 +1,8 @@
+          +module imi/tunnel
+          +
+          +go 1.23.1
+          +
+          +require (
+          +	github.com/coder/websocket v1.8.14
+          +	github.com/hashicorp/yamux v0.1.2
+          +)
+          diff --git a/tunnel/go.sum b/tunnel/go.sum
+          new file mode 100644
+          index 0000000..f3dabd3
+          --- /dev/null
+          +++ b/tunnel/go.sum
+          @@ -0,0 +1,4 @@
+          +github.com/coder/websocket v1.8.14 h1:9L0p0iKiNOibykf283eHkKUHHrpG7f65OE3BhhO7v9g=
+          +github.com/coder/websocket v1.8.14/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
+          +github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=
+          +github.com/hashicorp/yamux v0.1.2/go.mod h1:C+zze2n6e/7wshOZep2A70/aQU6QBRWJO/G6FT1wIns=
+          diff --git a/tunnel/relay.go b/tunnel/relay.go
+          new file mode 100644
+          index 0000000..26d97b4
+          --- /dev/null
+          +++ b/tunnel/relay.go
+          @@ -0,0 +1,58 @@
+          +package main
+          +
+          +import (
+          +	"github.com/hashicorp/yamux"
+          +	"io"
+          +	"net"
+          +	"time"
+          +)
+          +
+          +func options() *yamux.Config {
+          +	c := yamux.DefaultConfig()
+          +	c.LogOutput = io.Discard
+          +	c.KeepAliveInterval = 15 * time.Second
+          +	c.ConnectionWriteTimeout = 10 * time.Second
+          +	c.StreamOpenTimeout = 10 * time.Second
+          +	return c
+          +}
+          +func target(id byte) string {
+          +	switch id {
+          +	case 0:
+          +		return "127.0.0.1:8740"
+          +	case 1:
+          +		return "127.0.0.1:8741"
+          +	}
+          +	return ""
+          +}
+          +func pump(a, b net.Conn) {
+          +	defer a.Close()
+          +	defer b.Close()
+          +	done := make(chan struct{}, 2)
+          +	go func() { io.Copy(a, b); done <- struct{}{} }()
+          +	go func() { io.Copy(b, a); done <- struct{}{} }()
+          +	<-done
+          +}
+          +func handle(s net.Conn, dial func(string) (net.Conn, error)) {
+          +	defer s.Close()
+          +	var id [1]byte
+          +	s.SetReadDeadline(time.Now().Add(5 * time.Second))
+          +	if _, e := io.ReadFull(s, id[:]); e != nil || target(id[0]) == "" {
+          +		return
+          +	}
+          +	s.SetReadDeadline(time.Time{})
+          +	c, e := dial(target(id[0]))
+          +	if e == nil {
+          +		pump(c, s)
+          +	}
+          +}
+          +func sendStream(session *yamux.Session, c net.Conn, id byte) {
+          +	defer c.Close()
+          +	s, e := session.Open()
+          +	if e != nil {
+          +		return
+          +	}
+          +	defer s.Close()
+          +	if _, e = s.Write([]byte{id}); e == nil {
+          +		pump(c, s)
+          +	}
+          +}
+          diff --git a/tunnel/relay_test.go b/tunnel/relay_test.go
+          new file mode 100644
+          index 0000000..be65b90
+          --- /dev/null
+          +++ b/tunnel/relay_test.go
+          @@ -0,0 +1,44 @@
+          +package main
+          +
+          +import (
+          +	"github.com/hashicorp/yamux"
+          +	"io"
+          +	"net"
+          +	"testing"
+          +	"time"
+          +)
+          +
+          +func TestRelay(t *testing.T) {
+          +	if target(2) != "" || target(0) != "127.0.0.1:8740" || target(1) != "127.0.0.1:8741" {
+          +		t.Fatal("ports")
+          +	}
+          +	a, b := net.Pipe()
+          +	c, _ := yamux.Client(a, options())
+          +	s, _ := yamux.Server(b, options())
+          +	defer c.Close()
+          +	defer s.Close()
+          +	for _, id := range []byte{0, 1} {
+          +		x, y := net.Pipe()
+          +		defer x.Close()
+          +		x.SetDeadline(time.Now().Add(time.Second * 3))
+          +		go sendStream(c, y, id)
+          +		z, e := s.Accept()
+          +		if e != nil {
+          +			t.Fatal(e)
+          +		}
+          +		go handle(z, func(addr string) (net.Conn, error) {
+          +			if addr != target(id) {
+          +				t.Error("target")
+          +			}
+          +			p, q := net.Pipe()
+          +			go func() { defer q.Close(); io.Copy(q, q) }()
+          +			return p, nil
+          +		})
+          +		x.Write([]byte("test"))
+          +		buf := make([]byte, 4)
+          +		if _, e := io.ReadFull(x, buf); e != nil || string(buf) != "test" {
+          +			t.Fatal(e)
+          +		}
+          +		x.Close()
+          +	}
+          +}
+          END_PATCH
+      - name: Apply embedded imi-voice patch
+        run: |
+          set -euo pipefail
+          git apply --whitespace=nowarn - <<'END_VOICE_PATCH'
+          diff --git a/libsmserver/Tweak.h b/libsmserver/Tweak.h
+          index a48a902..eb4443e 100644
+          --- a/libsmserver/Tweak.h
+          +++ b/libsmserver/Tweak.h
+          @@ -12,6 +12,8 @@
+           
+           @interface CKComposition : NSObject
+           + (CKComposition *)composition;
+          ++ (CKComposition *)audioCompositionWithMediaObject:(id)object;
+          +- (BOOL)isAudioComposition;
+           - (id)initWithText:(id)arg1 subject:(id)arg2;
+           - (id)compositionByAppendingMediaObject:(id)arg1;
+           - (id)compositionByAppendingText:(id)arg1;
+          @@ -118,6 +120,8 @@
+           @end
+           
+           @interface IMMessageItem : NSObject
+          +- (void)setThreadIdentifier:(NSString *)identifier;
+          +- (NSString *)threadIdentifier;
+           - (NSString *)subject;
+           - (NSAttributedString *)body;
+           - (id)sender;
+          diff --git a/libsmserver/Tweak.xm b/libsmserver/Tweak.xm
+          index 81f64d3..1283bbe 100644
+          --- a/libsmserver/Tweak.xm
+          +++ b/libsmserver/Tweak.xm
+          @@ -642,7 +642,7 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+           - (id)handleMethod:(NSString *)method args:(id)args {
+           	SMSLog(@"event=ipc_method method=%@", method);
+           	if ([method isEqualToString:@"ping"]) return [self ping];
+          -	if ([method isEqualToString:@"sendText"]) return [self sendText:args];
+          +	if ([method isEqualToString:@"sendText"] || [method isEqualToString:@"sendReply"]) return [self sendText:args];
+           	if ([method isEqualToString:@"setAllAsRead"]) return [self setAllAsRead:args];
+           	if ([method isEqualToString:@"sendTapback"]) return [self sendTapback:args];
+           	if ([method isEqualToString:@"getPinnedChats"]) return [self getPinnedChats];
+          @@ -662,7 +662,12 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+           		unsigned long long caps = [controller respondsToSelector:@selector(processCapabilities)] ? [controller processCapabilities] : 0;
+           		return @{@"capabilities": @(caps)};
+           	});
+          -	return @{@"version": SMSTweakVersion, @"pid": @(getpid()), @"connected": @(connected), @"capabilities": state[@"capabilities"] ?: @0};
+          +	return @{@"version": SMSTweakVersion, @"pid": @(getpid()), @"connected": @(connected), @"capabilities": state[@"capabilities"] ?: @0,
+          +		@"native_voice": @([%c(CKComposition) respondsToSelector:@selector(audioCompositionWithMediaObject:)] &&
+          +			[%c(CKComposition) instancesRespondToSelector:@selector(isAudioComposition)]),
+          +		@"reply": @([%c(IMMessage) instancesRespondToSelector:@selector(_imMessageItem)] &&
+          +			[%c(IMMessageItem) instancesRespondToSelector:@selector(setThreadIdentifier:)] &&
+          +			[%c(IMMessageItem) instancesRespondToSelector:@selector(threadIdentifier)])};
+           }
+           
+           - (void)refreshServiceForAddress:(NSString *)address timeout:(double)timeout {
+          @@ -843,12 +848,16 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+           				SMSLog(@"event=conversation_sender_synced");
+           			}
+           		}
+          +		NSString *reply = SMSStringArg(vals, @"reply_to_guid");
+          +		if (reply.length && (!conversation || ![service isEqualToString:@"iMessage"]))
+          +			return SMSSendResult(NO, @"reply_unsupported", service, nil);
+           		NSAttributedString *text = [[NSAttributedString alloc] initWithString:body];
+           		if (conversation) {
+           			CKComposition *composition = [%c(CKComposition) composition];
+           			CKMediaObjectManager *manager = [%c(CKMediaObjectManager) sharedInstance];
+           			NSUInteger added = 0;
+          -			for (id path in attachments) {
+          +            BOOL voice = NO;
+          +            for (id path in attachments) {
+           				if (![path isKindOfClass:[NSString class]]) continue;
+           				if (![[NSFileManager defaultManager] isReadableFileAtPath:path]) {
+           					SMSLog(@"event=send_text_attachment_unreadable path=%@", path);
+          @@ -859,16 +868,35 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+           					SMSLog(@"event=send_text_attachment_failed path=%@", path);
+           					continue;
+           				}
+          -				composition = [composition compositionByAppendingMediaObject:object];
+          +				if (attachments.count == 1 && !body.length && !subject.length && [service isEqualToString:@"iMessage"] &&
+          +                    [[path lastPathComponent] isEqualToString:@"iMi.m4a"] &&
+          +                    [%c(CKComposition) respondsToSelector:@selector(audioCompositionWithMediaObject:)]) {
+          +                    CKComposition *audio = [%c(CKComposition) audioCompositionWithMediaObject:object];
+          +                    if ([audio respondsToSelector:@selector(isAudioComposition)] && [audio isAudioComposition]) {
+          +                        composition = audio;
+          +                        voice = YES;
+          +                    }
+          +                }
+          +                if (!voice) composition = [composition compositionByAppendingMediaObject:object];
+           				added++;
+           			}
+          -			if (text.length) composition = [composition compositionByAppendingText:text];
+          +			if (added != attachments.count) return SMSSendResult(NO, @"attachment_unreadable", service, nil);
+          +			if (!voice && text.length) composition = [composition compositionByAppendingText:text];
+           			if (subject.length) [composition setSubject:[[NSAttributedString alloc] initWithString:subject]];
+           			IMMessage *message = [conversation messageWithComposition:composition];
+           			if (!message) {
+           				SMSLog(@"event=send_text_failed reason=message_from_composition_nil");
+           				return SMSSendResult(NO, @"compose_failed", nil, nil);
+           			}
+          +			if (reply.length) {
+          +				IMMessageItem *item = [message respondsToSelector:@selector(_imMessageItem)] ? [message _imMessageItem] : nil;
+          +				if (![item respondsToSelector:@selector(setThreadIdentifier:)] || ![item respondsToSelector:@selector(threadIdentifier)])
+          +					return SMSSendResult(NO, @"reply_unsupported", service, nil);
+          +				NSString *thread = [@"r:0:0:" stringByAppendingString:reply];
+          +				[item setThreadIdentifier:thread];
+          +				if (![[item threadIdentifier] isEqualToString:thread])
+          +					return SMSSendResult(NO, @"reply_unsupported", service, nil);
+          +			}
+           			Class serviceClass = %c(IMServiceImpl);
+           			id smsService = [serviceClass respondsToSelector:@selector(smsService)] ? [serviceClass smsService] : nil;
+           			if ([service isEqualToString:@"SMS"] && smsService && [conversation respondsToSelector:@selector(sendMessage:onService:newComposition:)]) {
+          @@ -878,8 +906,10 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+           			}
+           			NSString *sentFrom = SMSSentFromAddress(chat, message);
+           			SMSLog(@"event=send_text_dispatched path=composition service=%@ attachments=%lu from=%@ guid=%@", service, (unsigned long)added, sentFrom.length ? SMSAddressType(sentFrom) : @"unknown", [message respondsToSelector:@selector(guid)] ? [message guid] : @"?");
+          -			if (attachments.count && !added) return SMSSendResult(NO, @"attachment_unreadable", service, sentFrom);
+          -			return SMSSendResult(YES, nil, service, sentFrom);
+          +			NSMutableDictionary *result = [SMSSendResult(YES, nil, service, sentFrom) mutableCopy];
+          +			if ([message respondsToSelector:@selector(guid)] && [message guid].length) result[@"guid"] = [message guid];
+          +			if (added) result[@"media_mode"] = voice ? @"native_voice" : @"attachment";
+          +			return result;
+           		}
+           		if (chat && !attachments.count) {
+           			Class messageClass = %c(IMMessage);
+          @@ -896,7 +926,9 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+           			[chat sendMessage:message];
+           			NSString *sentFrom = SMSSentFromAddress(chat, message);
+           			SMSLog(@"event=send_text_dispatched path=imchat from=%@ guid=%@", sentFrom.length ? SMSAddressType(sentFrom) : @"unknown", [message guid]);
+          -			return SMSSendResult(YES, nil, service, sentFrom);
+          +			NSMutableDictionary *sent = [SMSSendResult(YES, nil, service, sentFrom) mutableCopy];
+          +			if ([message guid].length) sent[@"guid"] = [message guid];
+          +			return sent;
+           		}
+           		SMSLog(@"event=send_text_failed reason=no_conversation chat=%d conversation=%d", chat != nil, conversation != nil);
+           		return SMSSendResult(NO, @"no_conversation", nil, nil);
+          diff --git a/src/SMServer/ios/Sender.h b/src/SMServer/ios/Sender.h
+          index a99f6b4..1e2cd94 100644
+          --- a/src/SMServer/ios/Sender.h
+          +++ b/src/SMServer/ios/Sender.h
+          @@ -26,6 +26,7 @@
+           - (BOOL)sendIPCText:(NSString *)body withSubject:(NSString *)subject toAddress:(NSString *)address withAttachments:(NSArray *)paths;
+           - (NSString *)sendTextReturningFailure:(NSString *)body withSubject:(NSString *)subject toAddress:(NSString *)address withAttachments:(NSArray *)paths;
+           - (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths;
+          +- (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths replyTo:(NSString *)reply;
+           - (NSArray *)getSenders;
+           - (NSDictionary *)getIMessageStatus:(NSArray *)addresses;
+           - (BOOL)markConvoAsRead:(NSString *)chat_id;
+          diff --git a/src/SMServer/ios/Sender.m b/src/SMServer/ios/Sender.m
+          index 700e4e3..ddab12e 100644
+          --- a/src/SMServer/ios/Sender.m
+          +++ b/src/SMServer/ios/Sender.m
+          @@ -148,17 +148,22 @@ static BOOL SMSBoolResult(id result) {
+           }
+           
+           - (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths {
+          +	return [self sendText:body subject:subject toAddress:address from:from attachments:paths replyTo:nil];
+          +}
+          +
+          +- (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths replyTo:(NSString *)reply {
+           	NSMutableArray *files = [NSMutableArray array];
+           	for (id path in paths ?: @[]) {
+           		if ([path isKindOfClass:[NSString class]]) [files addObject:path];
+           	}
+           	NSMutableDictionary *args = [NSMutableDictionary dictionaryWithDictionary:@{@"body": body ?: @"", @"subject": subject ?: @"", @"address": address ?: @"", @"attachment": files}];
+           	if (from.length) args[@"from"] = from;
+          -	id result = SMSCallSpringBoard(@"sendText", args, SMSSendTimeout);
+          +	if (reply.length) args[@"reply_to_guid"] = reply;
+          +	id result = SMSCallSpringBoard(reply.length ? @"sendReply" : @"sendText", args, SMSSendTimeout);
+           	BOOL ok = SMSBoolResult(result);
+           	NSMutableDictionary *outcome = [NSMutableDictionary dictionaryWithObject:@(ok) forKey:@"ok"];
+           	if ([result isKindOfClass:[NSDictionary class]]) {
+          -		for (NSString *key in @[@"reason", @"service", @"from"]) {
+          +		for (NSString *key in @[@"reason", @"service", @"from", @"guid", @"media_mode"]) {
+           			if ([result[key] isKindOfClass:[NSString class]]) outcome[key] = result[key];
+           		}
+           	}
+          diff --git a/src/SMServer/shared/ChatDelegate.swift b/src/SMServer/shared/ChatDelegate.swift
+          index 3041639..af44d05 100644
+          --- a/src/SMServer/shared/ChatDelegate.swift
+          +++ b/src/SMServer/shared/ChatDelegate.swift
+          @@ -72,7 +72,9 @@ final class ChatDelegate {
+           		}
+           		sqlite3_finalize(statement)
+           
+          -		let columns = names.contains("destination_caller_id") ? ["m.destination_caller_id"] : []
+          +		let optional = ["destination_caller_id", "date_edited", "date_retracted", "date_delivered",
+          +			"is_sent", "is_delivered", "error", "is_audio_message", "reply_to_guid", "thread_originator_guid"]
+          +		let columns = optional.filter { names.contains($0) }.map { "m." + $0 }
+           		receiving_address_columns = columns
+           		Const.log("event=message_columns destination_caller_id=\(!columns.isEmpty) total=\(names.count)")
+           		return columns
+          @@ -293,6 +295,23 @@ final class ChatDelegate {
+           				texts[i]["date_read"] = Int(read)
+           			}
+           
+          +			for key in ["date_edited", "date_retracted", "date_delivered", "error"] {
+          +				if let raw = texts[i][key] as? String { texts[i][key] = Int(raw) }
+          +			}
+          +			for key in ["is_sent", "is_delivered", "is_audio_message"] {
+          +				if let raw = texts[i][key] as? String { texts[i][key] = raw == "1" }
+          +			}
+          +			if texts[i]["is_from_me"] as? Bool == true {
+          +				let row = texts[i]
+          +				let status: String
+          +				if (row["date_read"] as? Int ?? 0) > 0 { status = "read" }
+          +				else if (row["date_delivered"] as? Int ?? 0) > 0 || row["is_delivered"] as? Bool == true { status = "delivered" }
+          +				else if (row["error"] as? Int ?? 0) != 0 { status = "failed" }
+          +				else if row["is_sent"] as? Bool == true { status = "sent" }
+          +				else { status = row["is_sent"] == nil ? "unknown" : "pending" }
+          +				texts[i]["delivery_status"] = status
+          +			}
+          +
+           			if let cache = texts[i]["cache_has_attachments"] as? String {
+           				texts[i]["cache_has_attachments"] = cache == "1"
+           			}
+          @@ -504,6 +523,75 @@ final class ChatDelegate {
+           		return ret_val
+           	}
+           
+          +	final func gatewayColumns() -> [String]? {
+          +		var db = createConnection()
+          +		guard db != nil else { return nil }
+          +		defer { closeDatabase(&db) }
+          +		let columns = receivingAddressColumns(db: db)
+          +		return columns.isEmpty ? nil : columns
+          +	}
+          +
+          +	final func recentDirect(_ destination: String, since: Int64) throws -> [String] {
+          +		var db = createConnection()
+          +		guard db != nil else { throw APIError.sendFailed("Database unavailable") }
+          +		defer { closeDatabase(&db) }
+          +		let cols = receivingAddressColumns(db: db)
+          +		guard cols.contains("m.destination_caller_id") else { throw APIError.notFound("Missing destination") }
+          +		let cutoff = (max(since, Int64(Date().timeIntervalSince1970) - 300) - 978307200) * 1000000000
+          +		var sql = "SELECT m.guid FROM message m JOIN chat_message_join j ON j.message_id=m.ROWID JOIN chat c ON c.ROWID=j.chat_id WHERE m.is_from_me=0 AND m.service='iMessage' AND c.style=45 AND m.destination_caller_id=? COLLATE NOCASE AND m.date >= \(cutoff) AND m.associated_message_type=0"
+          +		for col in ["m.date_edited","m.date_retracted"] where cols.contains(col) { sql += " AND coalesce(\(col),0)=0" }
+          +		sql += " ORDER BY m.date,m.ROWID LIMIT 101"
+          +		var stmt: OpaquePointer?
+          +		guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil) == SQLITE_OK else { throw APIError.sendFailed("Replay unavailable") }
+          +		defer { sqlite3_finalize(stmt) }
+          +		sqlite3_bind_text(stmt,1,destination,-1,unsafeBitCast(-1,to: sqlite3_destructor_type.self))
+          +		var ids = [String]()
+          +		while sqlite3_step(stmt) == SQLITE_ROW {
+          +			if let raw = sqlite3_column_text(stmt,0) { ids.append(String(cString:raw)) }
+          +		}
+          +		return ids
+          +	}
+          +
+          +	final func changeEvents(after cursor: String) throws -> [String: Any] {
+          +		let parts = cursor.components(separatedBy: ":")
+          +		guard parts.count == 3, let stamp = Int64(parts[0]), let row = Int64(parts[1]),
+          +			let kind = Int(parts[2]), stamp >= 0, row >= 0, (0...2).contains(kind) else {
+          +			throw APIError.badRequest("Invalid event cursor")
+          +		}
+          +		var db = createConnection()
+          +		guard db != nil else { throw APIError.sendFailed("Messages database unavailable") }
+          +		defer { closeDatabase(&db) }
+          +		let available = receivingAddressColumns(db: db)
+          +		var queries = [String]()
+          +		for (index, column) in ["m.date_edited", "m.date_retracted"].enumerated() where available.contains(column) {
+          +			queries.append("SELECT \(column) AS stamp, m.ROWID AS mid, \(index + 1) AS kind, m.guid AS guid FROM message m WHERE \(column) > 0 AND \(column) >= \(stamp)")
+          +		}
+          +		guard !queries.isEmpty else { throw APIError.notFound("No edit or retraction columns available") }
+          +		let sql = "SELECT stamp, mid, kind, guid FROM (" + queries.joined(separator: " UNION ALL ") +
+          +			") WHERE (stamp, mid, kind) > (\(stamp), \(row), \(kind)) ORDER BY stamp, mid, kind LIMIT 101"
+          +		var statement: OpaquePointer?
+          +		guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+          +			throw APIError.sendFailed("Cannot query message changes")
+          +		}
+          +		defer { sqlite3_finalize(statement) }
+          +		var items = [[String: String]]()
+          +		var next = cursor
+          +		var result = sqlite3_step(statement)
+          +		while result == SQLITE_ROW && items.count < 100 {
+          +			let date = sqlite3_column_int64(statement, 0)
+          +			let id = sqlite3_column_int64(statement, 1)
+          +			let type = sqlite3_column_int(statement, 2)
+          +			next = "\(date):\(id):\(type)"
+          +			if let guid = sqlite3_column_text(statement, 3) {
+          +				items.append(["guid": String(cString: guid), "type": type == 1 ? "edited" : "retracted",
+          +					"date": String(date), "cursor": next])
+          +			}
+          +			result = sqlite3_step(statement)
+          +		}
+          +		guard result == SQLITE_DONE || result == SQLITE_ROW else { throw APIError.sendFailed("Message changes unavailable") }
+          +		return ["items": items, "next_cursor": next, "has_more": result == SQLITE_ROW]
+          +	}
+          +
+           	final func loadMessages(num: String, num_items: Int, offset: Int = 0, from: Int = 0, surrounding: Int? = nil) -> [[String:Any]] {
+           		/// This loads the latest `num_items` messages from/to `num`, offset by `offset`.
+           
+          @@ -1154,6 +1242,10 @@ final class ChatDelegate {
+           
+           		var db = createConnection()
+           		var contact_db = createConnection(connection_string: Const.contacts_address)
+          +		defer {
+          +			if db != nil { closeDatabase(&db) }
+          +			if contact_db != nil { closeDatabase(&contact_db) }
+          +		}
+           		if db == nil || contact_db == nil { return [String:String]() }
+           
+           		var text_array: [[String:Any]] = [[String:Any]]()
+          @@ -1181,13 +1273,7 @@ final class ChatDelegate {
+           
+           		parseTexts(&text_array, db: db, contact_db: contact_db, is_group: (text_array[0]["room_name"] as? String)?.count ?? 0 > 0)
+           
+          -		let text = text_array[0]
+          -
+          -		Const.log("Closing databases and destroying pointers")
+          -		closeDatabase(&db)
+          -		closeDatabase(&contact_db)
+          -
+          -		return text
+          +		return text_array[0]
+           	}
+           
+           	final func getTapbackInformation(_ tapback: Int32, guid: String) -> [String:Any] {
+          diff --git a/src/SMServer/shared/ServerDelegate.swift b/src/SMServer/shared/ServerDelegate.swift
+          index e38872a..19dfee5 100644
+          --- a/src/SMServer/shared/ServerDelegate.swift
+          +++ b/src/SMServer/shared/ServerDelegate.swift
+          @@ -56,6 +56,8 @@ struct SendOutcome {
+           	let reason: String?
+           	let service: String?
+           	let from: String?
+          +	var guid: String? = nil
+          +	var mediaMode: String? = nil
+           
+           	var isSenderProblem: Bool {
+           		return reason?.hasPrefix("sender_") ?? false
+          @@ -645,6 +647,12 @@ class ServerDelegate {
+           			decorated["date_read_unix"] = NSNull()
+           		}
+           
+          +		for key in ["date_delivered", "date_edited", "date_retracted"] {
+          +			if let value = decorated[key] as? Int, value > 0 {
+          +				decorated[key + "_unix"] = Const.appleToUnix(Double(value))
+          +			}
+          +		}
+          +
+           		if let attachments = decorated["attachments"] as? [[String: String]] {
+           			decorated["attachments"] = attachments.map({ att -> [String: Any] in
+           				var item: [String: Any] = att
+          @@ -1170,6 +1178,50 @@ class ServerDelegate {
+           		}
+           
+           		switch head {
+          +			case "imi":
+          +				try requireMethod(method, oneOf: [.get])
+          +				_ = try requireAuth(req, ip: ip)
+          +				guard parts.count == 2, parts.last == "replay", let destination = req.query["destination"], !destination.isEmpty,
+          +					let since = Int64(req.query["since"] ?? ""), since > 0, since <= Int64(Date().timeIntervalSince1970) + 30 else { throw APIError.badRequest("Invalid replay") }
+          +				let ids = try chat_delegate.recentDirect(destination, since: since)
+          +				var events = [[String:Any]]()
+          +				for id in ids.prefix(100) {
+          +					let text = chat_delegate.getTextByGUID(id)
+          +					guard let addr = text["destination_caller_id"] as? String, addr.lowercased() == destination.lowercased() else { continue }
+          +					events.append(["command":"new-message","data":ServerDelegate.decorateMessage(text,chat:chat_delegate.getChatOfText(id))])
+          +				}
+          +				sendJSON(res, ["events":events,"truncated":ids.count > 100], extra:cors)
+          +
+          +			case "device", "events":
+          +				try requireMethod(method, oneOf: [.get])
+          +				_ = try requireAuth(req, ip: ip)
+          +				guard parts.count == 1 else { throw APIError.notFound("No such endpoint") }
+          +				if head == "events" {
+          +					let changes = try chat_delegate.changeEvents(after: req.query["cursor"] ?? "0:0:0")
+          +					sendJSON(res, changes, extra: cors)
+          +				} else {
+          +					let ping = tweakPing()
+          +					let columns = chat_delegate.gatewayColumns() ?? []
+          +					let connected = ping?["connected"] as? Bool ?? false
+          +					let state = Const.getBatteryState()
+          +					var info = healthInfo()
+          +					info["ok"] = connected && !columns.isEmpty
+          +					info["database"] = !columns.isEmpty
+          +					info["tweak_reachable"] = ping != nil
+          +					info["daemon_connected"] = connected
+          +					info["watcher"] = watcherListening()
+          +					info["battery"] = ["percentage": Const.getBatteryLevel(), "charging": state == .charging || state == .full] as [String: Any]
+          +					info["capabilities"] = [
+          +						"replay": columns.contains("m.destination_caller_id"),
+          +						"native_voice": ping?["native_voice"] as? Bool ?? false,
+          +						"reply": ping?["reply"] as? Bool ?? false,
+          +						"edited": columns.contains("m.date_edited"),
+          +						"retracted": columns.contains("m.date_retracted"),
+          +						"delivery_status": columns.contains("m.is_delivered") || columns.contains("m.date_delivered")
+          +					]
+          +					sendJSON(res, info, extra: cors)
+          +				}
+          +
+           			case "health":
+           				try requireMethod(method, oneOf: [.get])
+           				sendJSON(res, healthInfo(), extra: cors)
+          @@ -1830,6 +1882,16 @@ class ServerDelegate {
+           		}
+           
+           		var params: [String: Any] = ["text": text, "subject": subject, "chat": chat_id]
+          +		if body["reply_to_guid"] != nil {
+          +			guard let guid = body["reply_to_guid"] as? String, UUID(uuidString: guid) != nil,
+          +				chat_delegate.getChatOfText(guid) == chat_id else {
+          +				throw APIError.badRequest("reply_to_guid must identify a message in this chat")
+          +			}
+          +			guard tweakPing()?["reply"] as? Bool == true else {
+          +				throw APIError.sendFailed("Native replies unavailable")
+          +			}
+          +			params["reply_to_guid"] = guid
+          +		}
+           		if !photos.isEmpty {
+           			params["photos"] = photos.joined(separator: ":")
+           		}
+          @@ -1851,7 +1913,7 @@ class ServerDelegate {
+           		}
+           		switch outcome.code {
+           			case 200:
+          -				return ["ok": true, "accepted": true, "chat_id": chat_id, "attachments": files.count + photos.count, "from": ServerDelegate.orNull(outcome.from), "service": ServerDelegate.orNull(outcome.service)]
+          +				return ["ok": true, "accepted": true, "chat_id": chat_id, "guid": ServerDelegate.orNull(outcome.guid), "media_mode": ServerDelegate.orNull(outcome.mediaMode), "attachments": files.count + photos.count, "from": ServerDelegate.orNull(outcome.from), "service": ServerDelegate.orNull(outcome.service)]
+           			case 400:
+           				throw APIError.badRequest("Nothing to send")
+           			default:
+          @@ -2107,7 +2169,11 @@ class ServerDelegate {
+           			return SendOutcome(code: 400, reason: nil, service: nil, from: nil)
+           		}
+           
+          +		#if os(iOS)
+          +		let result = ServerDelegate.sender.sendText(body, subject: subject, toAddress: address, from: from.isEmpty ? nil : from, attachments: files, replyTo: params["reply_to_guid"] as? String) ?? [AnyHashable: Any]()
+          +		#else
+           		let result = ServerDelegate.sender.sendText(body, subject: subject, toAddress: address, from: from.isEmpty ? nil : from, attachments: files) ?? [AnyHashable: Any]()
+          +		#endif
+           		let ok = result["ok"] as? Bool ?? false
+           		let outcome = SendOutcome(
+           			code: ok ? 200 : 503,
+          @@ -2117,7 +2183,10 @@ class ServerDelegate {
+           		)
+           		let code = outcome.isSenderProblem ? 400 : outcome.code
+           		Const.log("event=message.send.ipc chat=\(address) ok=\(ok) reason=\(outcome.reason ?? "none") service=\(outcome.service ?? "none") from_given=\(!from.isEmpty) from_reported=\(outcome.from != nil) files=\(files.count)")
+          -		return SendOutcome(code: code, reason: outcome.reason, service: outcome.service, from: outcome.from)
+          +		var response = SendOutcome(code: code, reason: outcome.reason, service: outcome.service, from: outcome.from)
+          +		response.guid = result["guid"] as? String
+          +		response.mediaMode = result["media_mode"] as? String
+          +		return response
+           	}
+           
+           	static func sendGetRequest(params: [String:String]) -> (Int, String) {
+          END_VOICE_PATCH
+          git apply --whitespace=nowarn - <<'END_PULL'
+          diff --git a/src/SMServer/shared/ServerDelegate.swift b/src/SMServer/shared/ServerDelegate.swift
+          index 05f336b..9e4cbad 100644
+          --- a/src/SMServer/shared/ServerDelegate.swift
+          +++ b/src/SMServer/shared/ServerDelegate.swift
+          @@ -1,5 +1,6 @@
+           import Foundation
+           import Criollo
+          +import CryptoKit
+           
+           #if os(iOS)
+           import UIKit
+          @@ -153,6 +154,139 @@ struct StaticAsset {
+           	let etag: String
+           }
+           
+          +private final class IMIPull: NSObject, URLSessionTaskDelegate {
+          +    static let shared = IMIPull()
+          +    private let lock = NSLock()
+          +    private var busy = Set<String>()
+          +    private let root = URL(fileURLWithPath: "/var/mobile/Library/SMServer/pull-v1", isDirectory: true)
+          +    private let queue: OperationQueue = {
+          +        let q = OperationQueue()
+          +        q.maxConcurrentOperationCount = 2
+          +        return q
+          +    }()
+          +    private lazy var session: URLSession = {
+          +        let c = URLSessionConfiguration.ephemeral
+          +        c.urlCache = nil
+          +        c.httpCookieStorage = nil
+          +        c.timeoutIntervalForResource = 16
+          +        return URLSession(configuration: c, delegate: self, delegateQueue: nil)
+          +    }()
+          +    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+          +        completionHandler(nil)
+          +    }
+          +    private func digest(_ p: Data) -> String {
+          +        SHA256.hash(data:p).map { String(format:"%02x",$0) }.joined()
+          +    }
+          +    private func prune() {
+          +        let fm = FileManager.default
+          +        for d in (try? fm.contentsOfDirectory(at:root, includingPropertiesForKeys:[.contentModificationDateKey])) ?? [] {
+          +            guard !busy.contains(d.lastPathComponent), let date = try? d.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate, date.timeIntervalSinceNow < -3600 else { continue }
+          +            try? fm.removeItem(at:d)
+          +        }
+          +    }
+          +    override init() {
+          +        super.init()
+          +        prune()
+          +    }
+          +    func start(_ m:[String:Any], _ chat:String) throws -> [String:Any] {
+          +        guard let id = m["id"] as? String, id.utf8.count == 48, id.range(of:"^[0-9a-f]{48}$",options:.regularExpression) != nil,
+          +              let name = m["filename"] as? String, !name.isEmpty, name.utf8.count <= 180, !name.hasPrefix("."), !name.contains("/"), !name.contains("\\"), !name.contains(":"),
+          +              let size = m["size"] as? Int, (1...25165824).contains(size),
+          +              let hash = m["sha256"] as? String, hash.count == 64,
+          +              let text = m["text"] as? String, let expires = m["expires"] as? Int,
+          +              (1...240).contains(expires - Int(Date().timeIntervalSince1970)) else { throw APIError.badRequest("Invalid task") }
+          +        lock.lock(); defer { lock.unlock() }
+          +        let dir = root.appendingPathComponent(id,isDirectory:true)
+          +        let receipt = dir.appendingPathComponent(".receipt")
+          +        let binding = dir.appendingPathComponent(".binding")
+          +        let identity = Data(digest(try JSONSerialization.data(withJSONObject:[chat,name,hash,text,String(size),String(expires)])).utf8)
+          +        let fm = FileManager.default
+          +        if fm.fileExists(atPath:dir.path) {
+          +            guard try Data(contentsOf:binding) == identity else { throw APIError.badRequest("Task conflict") }
+          +        } else {
+          +            try fm.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+          +            try identity.write(to:binding,options:.atomic)
+          +        }
+          +        let pending:[String:Any] = ["id":id,"chat_id":chat,"state":"pending"]
+          +        if busy.contains(id) { return pending }
+          +        if fm.fileExists(atPath:receipt.path) {
+          +            guard let saved = try JSONSerialization.jsonObject(with:Data(contentsOf:receipt)) as? [String:Any] else { throw APIError.badRequest("Invalid receipt") }
+          +            return saved
+          +        }
+          +        guard busy.count < 8 else { return pending }
+          +        busy.insert(id)
+          +        let client = session
+          +        queue.addOperation {
+          +            defer {
+          +                self.lock.lock(); self.busy.remove(id); self.lock.unlock()
+          +                DispatchQueue.global().asyncAfter(deadline:.now()+3610) {
+          +                    self.lock.lock(); self.prune(); self.lock.unlock()
+          +                }
+          +            }
+          +            var result = pending
+          +            let file = dir.appendingPathComponent(name)
+          +            do {
+          +                try self.fetch(client,id,size,hash,file,expires)
+          +            } catch {
+          +                result["state"] = "download_failed"
+          +                try? JSONSerialization.data(withJSONObject:result).write(to:receipt,options:.atomic)
+          +                return
+          +            }
+          +            guard Int(Date().timeIntervalSince1970) < expires else { return }
+          +            result["state"] = "unknown"
+          +            do {
+          +                try JSONSerialization.data(withJSONObject:result).write(to:receipt,options:.atomic)
+          +            } catch { return }
+          +            let sent = ServerDelegate.sendText(params:["chat":chat,"text":text,"subject":""],new_files:[file.path])
+          +            if sent.code == 200 && sent.service == "iMessage" {
+          +                result["state"] = "accepted"
+          +                result["accepted"] = true
+          +                result["attachments"] = 1
+          +                result["service"] = "iMessage"
+          +                result["guid"] = sent.guid ?? ""
+          +                try? JSONSerialization.data(withJSONObject:result).write(to:receipt,options:.atomic)
+          +            }
+          +        }
+          +        return pending
+          +    }
+          +    private final class Part {
+          +        var data:Data?
+          +    }
+          +    private func fetch(_ client:URLSession,_ id:String,_ size:Int,_ hash:String,_ file:URL,_ expires:Int) throws {
+          +        let part = file.deletingLastPathComponent().appendingPathComponent(".part")
+          +        let fm = FileManager.default
+          +        if !fm.fileExists(atPath:part.path) { try Data().write(to:part) }
+          +        let handle = try FileHandle(forWritingTo:part)
+          +        defer { try? handle.close() }
+          +        var offset = Int(try handle.seekToEnd())
+          +        var failures = 0
+          +        while offset < size {
+          +            guard failures < 4 && Int(Date().timeIntervalSince1970) < expires else { throw URLError(.timedOut) }
+          +            let last = min(size,offset+524288)-1
+          +            var req = URLRequest(url:URL(string:"https://imi.rest/original/"+id+".bin")!)
+          +            let range = "bytes "+String(offset)+"-"+String(last)+"/"+String(size)
+          +            let count = last-offset+1
+          +            req.setValue("bytes="+String(offset)+"-"+String(last),forHTTPHeaderField:"Range")
+          +            req.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
+          +            let done = DispatchSemaphore(value:0)
+          +            let box = Part()
+          +            let task = client.dataTask(with:req) { data,response,error in
+          +                defer { done.signal() }
+          +                if error == nil, let http = response as? HTTPURLResponse, http.statusCode == 206, http.value(forHTTPHeaderField:"Content-Range") == range, data?.count == count { box.data = data }
+          +            }
+          +            task.resume()
+          +            guard done.wait(timeout:.now()+20) == .success else { task.cancel(); failures += 1; continue }
+          +            guard let data = box.data else { failures += 1; Thread.sleep(forTimeInterval:Double(failures)); continue }
+          +            try handle.write(contentsOf:data)
+          +            offset += data.count
+          +        }
+          +        try handle.synchronize()
+          +        guard offset == size, digest(try Data(contentsOf:part)) == hash else { throw URLError(.cannotDecodeContentData) }
+          +        if fm.fileExists(atPath:file.path) { try fm.removeItem(at:file) }
+          +        try fm.moveItem(at:part,to:file)
+          +    }
+          +}
+          +
+           class ServerDelegate {
+           	let server = CRHTTPServer()
+           	let socket = SocketDelegate()
+          @@ -1304,6 +1438,7 @@ class ServerDelegate {
+           
+           	func healthInfo() -> [String: Any] {
+           		return [
+          +            "imi_pull": true,
+           			"ok": true,
+           			"name": Const.api_product_name,
+           			"version": Const.appVersion(),
+          @@ -1499,7 +1634,13 @@ class ServerDelegate {
+           		}
+           
+           		switch parts[1] {
+          -			case "messages":
+          +            case "imi-pull":
+          +                try requireMethod(method, oneOf: [.post])
+          +                let auth = try requireAuth(req, ip: ip)
+          +                guard auth.method == .apiToken, ["127.0.0.1","::1","::ffff:127.0.0.1"].contains(ip) else { throw APIError.badRequest("Local token required") }
+          +                let receipt = try IMIPull.shared.start(ServerDelegate.jsonBody(req), chat_id)
+          +                sendJSON(res, status: 202, receipt, extra: cors)
+          +            case "messages":
+           				try requireMethod(method, oneOf: [.get, .post])
+           				if method == .get {
+           					let page = try listMessages(chat_id, req: req)
+          END_PULL
+          xcrun swiftc -frontend -parse src/SMServer/shared/ServerDelegate.swift
+          grep -q "audioCompositionWithMediaObject" libsmserver/Tweak.xm
+          grep -q "isAudioComposition" libsmserver/Tweak.xm
+          grep -q "native_voice" libsmserver/Tweak.xm
+          grep -q "case \"device\", \"events\":" src/SMServer/shared/ServerDelegate.swift
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: tunnel/go.sum
+      - name: Verify isolated WSS relay
+        working-directory: tunnel
+        run: go test -timeout 45s .
+      - name: Check preinstalled tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          pod --version
+          openssl version
+          python3 --version
+      - name: Download and verify Intel ldid
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/sign-tools"
+          mkdir -p "$dir"
+          cd "$dir"
+          curl -fsSL --retry 2 --max-time 45 https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64 -o ldid
+          echo 'd15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6  ldid' | shasum -a 256 -c -
+          chmod 755 ldid
+          otool -L ./ldid
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Test signing a temporary executable
+        run: |
+          set -eu
+          command -v ldid
+          printf 'int main(void){return 0;}\n' | xcrun clang -x c - -o "$RUNNER_TEMP/probe"
+          ldid -S "$RUNNER_TEMP/probe"
+      - name: Fetch Theos
+        timeout-minutes: 8
+        run: |
+          git clone --depth 1 --recursive --jobs 4 https://github.com/theos/theos.git "$HOME/theos"
+          git -C "$HOME/theos" rev-parse HEAD
+          test -d "$HOME/theos/makefiles"
+      - name: Install app pods
+        timeout-minutes: 8
+        working-directory: src
+        run: |
+          if [ ! -d Pods ]; then pod install; fi
+      - name: Build rootless debs
+        run: |
+          export THEOS="$HOME/theos"
+          bash package/build-rootless.sh
+      - name: Verify packages
+        run: |
+          set -euo pipefail
+          cd package/out
+          packages=(*.deb)
+          test "${#packages[@]}" -eq 2
+          for deb in "${packages[@]}"; do
+            ar -t "$deb" | grep -Fx debian-binary
+            ar -t "$deb" | grep -E '^data\.tar'
+          done
+          tmp="$(mktemp -d)"
+          tweak_deb="$(ls -1 com.janshai.libsmserver_*.deb | head -n 1)"
+          (cd "$tmp" && ar -x "$OLDPWD/$tweak_deb")
+          mkdir -p "$tmp/data"
+          tar -xf "$tmp"/data.tar* -C "$tmp/data"
+          dylib="$(find "$tmp/data" -name "*.dylib" | head -n 1)"
+          test -n "$dylib"
+          strings "$dylib" > "$tmp/selectors.txt"
+          for symbol in audioCompositionWithMediaObject: isAudioComposition native_voice; do
+            grep -Fq "$symbol" "$tmp/selectors.txt" || {
+              echo "::error::Missing tweak symbol: $symbol"
+              exit 1
+            }
+          done
+          rm -rf "$tmp"
+          shasum -a 256 ./*.deb > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: smserver-rootless-debs
+          path: |
+            package/out/*.deb
+            package/out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
