@@ -1,0 +1,787 @@
+name: SMServer SE2 WSS Relay 0.10.0 Edge
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: 5e7be259573f9f8ac29cd7cc44685054684b7cac
+      - name: Apply embedded SE2 integration
+        run: |
+          set -euo pipefail
+          git apply --whitespace=nowarn - <<'END_PATCH'
+          diff --git a/package/DEBIAN/control b/package/DEBIAN/control
+          index 187f43c..aa29878 100644
+          --- a/package/DEBIAN/control
+          +++ b/package/DEBIAN/control
+          @@ -1,7 +1,7 @@
+           Package: com.ianwelker.smserver
+           Depends: openssl, com.janshai.libsmserver (>= 0.9.3)
+           Name: SMServer
+          -Version: 0.9.4
+          +Version: 0.10.0
+           Architecture: iphoneos-arm64
+           Description: Send texts from your browser!
+           Maintainer: June Welker <junewelker@gmail.com>
+          diff --git a/package/DEBIAN/postinst b/package/DEBIAN/postinst
+          index 1941752..ea027be 100755
+          --- a/package/DEBIAN/postinst
+          +++ b/package/DEBIAN/postinst
+          @@ -41,4 +41,16 @@ log "event=ipc_dir_ready path=${ipc_dir}"
+           [ -d /var/jb/var/tmp/com.ianwelker.smserver ] || mkdir -p /var/jb/var/tmp/com.ianwelker.smserver
+           uicache -p "${dir}" || log "event=uicache_failed"
+           log "event=app_registered"
+          +mkdir -p "$ipc_dir/wg-run"
+          +chown mobile:mobile "$ipc_dir/wg-run"
+          +chmod 700 "$ipc_dir/wg-run"
+          +rm -f "$ipc_dir/wg-run/enabled" "$ipc_dir/wss.status"
+          +name=rest.imi.smserver
+          +plist=/var/jb/Library/LaunchDaemons/$name.plist
+          +mkdir -p /var/jb/Library/LaunchDaemons
+          +cp "/var/jb/usr/share/imi/$name.plist" "$plist"
+          +chown root:wheel "$plist"
+          +chmod 644 "$plist"
+          +launchctl bootout "system/$name" 2>/dev/null || true
+          +launchctl bootstrap system "$plist" || launchctl load "$plist"
+           exit 0
+          diff --git a/package/DEBIAN/prerm b/package/DEBIAN/prerm
+          new file mode 100755
+          index 0000000..8c8347c
+          --- /dev/null
+          +++ b/package/DEBIAN/prerm
+          @@ -0,0 +1,10 @@
+          +#!/var/jb/bin/sh
+          +if [ "$1" = upgrade ]; then
+          +  export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+          +  launchctl bootout system/rest.imi.smserver 2>/dev/null || true
+          +else
+          +  /var/jb/usr/bin/imi-wg off || true
+          +  /var/jb/bin/launchctl bootout system/rest.imi.smserver 2>/dev/null || launchctl bootout system/rest.imi.smserver 2>/dev/null || true
+          +  rm -f /var/jb/Library/LaunchDaemons/rest.imi.smserver.plist
+          +fi
+          +exit 0
+          diff --git a/package/build-rootless.sh b/package/build-rootless.sh
+          index a530dfb..a28e1cf 100755
+          --- a/package/build-rootless.sh
+          +++ b/package/build-rootless.sh
+          @@ -47,6 +47,17 @@ if [ ! -d "${ROOTDIR}/src/Pods" ]; then
+           	(cd "${ROOTDIR}/src" && pod install)
+           fi
+           
+          +require go
+          +export IMI_ARCHIVE="${WORK_DIR}/libimiwg.a"
+          +(
+          + cd "${ROOTDIR}/tunnel"
+          + export GOOS=ios GOARCH=arm64 CGO_ENABLED=1
+          + export CC="$(xcrun --sdk iphoneos -f clang)"
+          + export CGO_CFLAGS="-isysroot $(xcrun --sdk iphoneos --show-sdk-path) -arch arm64 -miphoneos-version-min=15.0"
+          + export CGO_LDFLAGS="${CGO_CFLAGS}"
+          + go build -mod=readonly -trimpath -buildmode=c-archive -o "$IMI_ARCHIVE" .
+          + xcrun lipo "$IMI_ARCHIVE" -verify_arch arm64
+          +)
+           ARCHIVE="${WORK_DIR}/SMServer.xcarchive"
+           log "event=app_build_start archive=${ARCHIVE}"
+           (cd "${ROOTDIR}/src" && xcodebuild archive \
+          @@ -55,6 +66,8 @@ log "event=app_build_start archive=${ARCHIVE}"
+           	-configuration Release \
+           	-archivePath "${ARCHIVE}" \
+           	-destination "generic/platform=iOS" \
+          +	STRIP_INSTALLED_PRODUCT=NO IMI_WG_LIB="$IMI_ARCHIVE" \
+          +	SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) IMI_WG_BUILD' \
+           	ARCHS="arm64" \
+           	EXCLUDED_ARCHS="arm64e" \
+           	ONLY_ACTIVE_ARCH=NO \
+          @@ -65,6 +78,8 @@ log "event=app_build_start archive=${ARCHIVE}"
+           	-quiet)
+           APP_SRC="${ARCHIVE}/Products/Applications/SMServer.app"
+           [ -d "${APP_SRC}" ] || { log "event=app_missing path=${APP_SRC}"; exit 1; }
+          +xcrun nm "${APP_SRC}/SMServer" > "${WORK_DIR}/symbols"
+          +grep -E ' _IMIStart$' "${WORK_DIR}/symbols"
+           log "event=app_build_done"
+           
+           STAGE="${WORK_DIR}/stage"
+          @@ -91,5 +106,8 @@ done
+           ldid -S"${ROOTDIR}/src/app.entitlements" "${APP}/SMServer"
+           log "event=signed path=${APP#${STAGE}}/SMServer entitlements=app.entitlements"
+           
+          +mkdir -p "$STAGE/var/jb/usr/bin" "$STAGE/var/jb/usr/share/imi"
+          +install -m755 "$ROOTDIR/package/imi-wg" "$STAGE/var/jb/usr/bin/imi-wg"
+          +install -m644 "$ROOTDIR/package/rest.imi.smserver.plist" "$STAGE/var/jb/usr/share/imi/"
+           APP_DEB="$(python3 -I "${ROOTDIR}/package/mkdeb.py" --root "${STAGE}" --debian "${ROOTDIR}/package/DEBIAN" --out-dir "${OUT_DIR}")"
+           log "event=done tweak_deb=${OUT_DIR}/$(basename "${TWEAK_DEB}") app_deb=${APP_DEB}"
+          diff --git a/package/imi-wg b/package/imi-wg
+          new file mode 100755
+          index 0000000..59d2657
+          --- /dev/null
+          +++ b/package/imi-wg
+          @@ -0,0 +1,14 @@
+          +#!/var/jb/bin/sh
+          +set -eu
+          +export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+          +[ "$(id -u)" = 0 ] || { echo 'Run as root'; exit 1; }
+          +name=rest.imi.smserver
+          +dir=/var/mobile/Library/SMServer
+          +plist=/var/jb/Library/LaunchDaemons/$name.plist
+          +case "${1:-status}" in
+          + off)
+          +   rm -f "$dir/wg-run/enabled" "$dir/wss.status"
+          +   ;;
+          + status) launchctl print "system/$name" ;;
+          + *) echo "imi-wg off|status"; exit 1 ;;
+          +esac
+          diff --git a/package/rest.imi.smserver.plist b/package/rest.imi.smserver.plist
+          new file mode 100644
+          index 0000000..b5611e5
+          --- /dev/null
+          +++ b/package/rest.imi.smserver.plist
+          @@ -0,0 +1,34 @@
+          +<?xml version="1.0" encoding="UTF-8"?>
+          +<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          +<plist version="1.0">
+          +<dict>
+          +	<key>EnvironmentVariables</key>
+          +	<dict>
+          +		<key>GOMAXPROCS</key>
+          +		<string>2</string>
+          +		<key>HOME</key>
+          +		<string>/var/mobile</string>
+          +		<key>IMI_WG</key>
+          +		<string>1</string>
+          +	</dict>
+          +	<key>GroupName</key>
+          +	<string>mobile</string>
+          +	<key>KeepAlive</key>
+          +    <dict><key>SuccessfulExit</key><false/></dict>
+          +    <key>QueueDirectories</key>
+          +    <array><string>/var/mobile/Library/SMServer/wg-run</string></array>
+          +	<key>Label</key>
+          +	<string>rest.imi.smserver</string>
+          +	<key>ProgramArguments</key>
+          +	<array>
+          +		<string>/var/jb/Applications/SMServer.app/SMServer</string>
+          +		<string>-b</string>
+          +	</array>
+          +	<key>RunAtLoad</key>
+          +	<true/>
+          +	<key>ThrottleInterval</key>
+          +	<integer>20</integer>
+          +	<key>UserName</key>
+          +	<string>mobile</string>
+          +</dict>
+          +</plist>
+          diff --git a/src/SMServer.xcodeproj/project.pbxproj b/src/SMServer.xcodeproj/project.pbxproj
+          index 029e5a9..dff8071 100644
+          --- a/src/SMServer.xcodeproj/project.pbxproj
+          +++ b/src/SMServer.xcodeproj/project.pbxproj
+          @@ -687,6 +687,11 @@
+           				MARKETING_VERSION = 0.7.0;
+           				ONLY_ACTIVE_ARCH = YES;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -760,6 +765,11 @@
+           				MARKETING_VERSION = 0.7.0;
+           				ONLY_ACTIVE_ARCH = YES;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -951,6 +961,11 @@
+           				MARKETING_VERSION = 0.9.4;
+           				ONLY_ACTIVE_ARCH = NO;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -1024,6 +1039,11 @@
+           				LINKER_DISPLAYS_MANGLED_NAMES = NO;
+           				MARKETING_VERSION = 0.9.4;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -1100,6 +1120,11 @@
+           				MARKETING_VERSION = 0.9.4;
+           				ONLY_ACTIVE_ARCH = NO;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          @@ -1171,6 +1196,11 @@
+           				LLVM_LTO = YES;
+           				MARKETING_VERSION = 0.9.4;
+           				OTHER_LDFLAGS = (
+          +					"$(IMI_WG_LIB)",
+          +                    "-framework",
+          +                    "Security",
+          +                    "-framework",
+          +                    "CoreFoundation",
+           					"$(inherited)",
+           					"-l\"z\"",
+           					"-framework",
+          diff --git a/src/SMServer/ios/SettingsView.swift b/src/SMServer/ios/SettingsView.swift
+          index e4e7603..c6f16f9 100644
+          --- a/src/SMServer/ios/SettingsView.swift
+          +++ b/src/SMServer/ios/SettingsView.swift
+          @@ -1,5 +1,51 @@
+           import SwiftUI
+           import UIKit
+          +import CryptoKit
+          +#if IMI_WG_BUILD
+          +private struct TunnelPanel: View {
+          +    @ObservedObject private var controller = ServerController.shared
+          +    private static let flag = "/var/mobile/Library/SMServer/wg-run/enabled"
+          +    private let status = "/var/mobile/Library/SMServer/wss.status"
+          +    @State private var enabled = FileManager.default.fileExists(atPath: TunnelPanel.flag)
+          +    @State private var notice = ""
+          +    private func change(_ on: Bool) {
+          +        let fm = FileManager.default
+          +        do {
+          +            if on {
+          +                let s = Settings.shared()
+          +                guard controller.isRunning, !controller.isBusy else { notice = "请先启动首页服务"; return }
+          +                guard s.server_port == 8741, s.socket_port == 8740, s.is_secure, s.require_authentication, s.api_token_enabled, !s.api_token.isEmpty else { notice = "请启用 TLS、身份验证和 API Token，端口使用 8741 和 8740"; return }
+          +                let key = SHA256.hash(data: Data(("imi-wss-v1:" + s.api_token).utf8)).map { String(format: "%02x", $0) }.joined()
+          +                let temp = status + UUID().uuidString
+          +                defer { try? fm.removeItem(atPath: temp) }
+          +                try Data(key.utf8).write(to: URL(fileURLWithPath: temp), options: [.withoutOverwriting, .completeFileProtectionUntilFirstUserAuthentication])
+          +                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temp)
+          +                try? fm.removeItem(atPath: status)
+          +                guard rename(temp, Self.flag) == 0 else { throw CocoaError(.fileWriteUnknown) }
+          +            } else { try fm.removeItem(atPath: Self.flag) }
+          +            enabled = on
+          +            notice = ""
+          +        } catch { notice = "开关更新失败，请检查安装权限" }
+          +    }
+          +    var body: some View {
+          +        Section(header: Text("iMi 安全连接")) {
+          +            Toggle("启用 WSS 反向隧道", isOn: Binding(get: { enabled }, set: change))
+          +            Text(controller.isRunning ? "SMServer：运行中" : "SMServer：未运行")
+          +            if enabled {
+          +                TimelineView(.periodic(from: Date(), by: 3)) { context in
+          +                    let attrs = try? FileManager.default.attributesOfItem(atPath: status)
+          +                    let date = attrs?[.modificationDate] as? Date ?? Date.distantPast
+          +                    let message = try? String(contentsOfFile: status, encoding: .utf8)
+          +                    let flagAttrs = try? FileManager.default.attributesOfItem(atPath: Self.flag)
+          +                    let since = flagAttrs?[.modificationDate] as? Date ?? Date.distantPast
+          +                    Text(context.date.timeIntervalSince(date) < 12 ? (message ?? "读取中") : (context.date.timeIntervalSince(since) < 25 ? "正在启动" : "后台进程未响应"))
+          +                }
+          +            }
+          +            Text(notice.isEmpty ? "仅转发本机 8740 和 8741 至 imi.rest。不占用系统 VPN，无需配置文件。" : notice).font(.footnote).foregroundColor(.secondary)
+          +        }
+          +    }
+          +}
+          +#endif
+           
+           struct SettingsView: View {
+           	@Environment(\.dismiss) private var dismiss
+          @@ -23,7 +69,10 @@ struct SettingsView: View {
+           	var body: some View {
+           		NavigationView {
+           			Form {
+          -				loadingSection
+          +                #if IMI_WG_BUILD
+          +                TunnelPanel()
+          +                #endif
+          +                loadingSection
+           				themeSection
+           				webInterfaceSection
+           				apiSection
+          diff --git a/src/SMServer/ios/entry.swift b/src/SMServer/ios/entry.swift
+          index 1b1aa02..ea98e42 100644
+          --- a/src/SMServer/ios/entry.swift
+          +++ b/src/SMServer/ios/entry.swift
+          @@ -1,8 +1,11 @@
+           import Foundation
+           import UIKit
+          +import Network
+           
+           @main
+           struct MainApp {
+          +    static let monitor = NWPathMonitor()
+          +    private static var seenPath = false
+           	static func main() throws {
+           		if CommandLine.argc > 1 {
+           			MainApp.setUpSignalHandlers()
+          @@ -10,7 +13,25 @@ struct MainApp {
+           			var token: Int32 = 0
+           			memorystatus_control(UInt32(5), getpid(), 500, &token, 0)
+           
+          -			let sets = Settings.shared()
+          +			if Settings.tunnelOnly {
+          +                #if IMI_WG_BUILD
+          +                let file = "/var/mobile/Library/SMServer/wss"
+          +                guard FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") else { exit(0) }
+          +                guard IMIStart() == 1 else {
+          +                    try? Data("启动失败，请检查配置及文件权限".utf8).write(to: URL(fileURLWithPath: file + ".status"), options: .atomic)
+          +                    exit(2)
+          +                }
+          +                monitor.pathUpdateHandler = { path in
+          +                    defer { MainApp.seenPath = true }
+          +                    if MainApp.seenPath && path.status == .satisfied { IMIRebind() }
+          +                }
+          +                monitor.start(queue: DispatchQueue(label: "imi.path"))
+          +                dispatchMain()
+          +                #else
+          +                exit(2)
+          +                #endif
+          +            }
+          +            let sets = Settings.shared()
+           			sets.parseArgs()
+           
+           			guard !sets.show_help else {
+          diff --git a/src/SMServer/shared/SMServer-Bridging-Header.h b/src/SMServer/shared/SMServer-Bridging-Header.h
+          index b6e5668..bab56fb 100644
+          --- a/src/SMServer/shared/SMServer-Bridging-Header.h
+          +++ b/src/SMServer/shared/SMServer-Bridging-Header.h
+          @@ -4,6 +4,8 @@
+           #import <Foundation/Foundation.h>
+           #import "PrivateHeaders.h"
+           #import "../ios/Sender.h"
+          +extern int IMIStart(void);
+          +extern void IMIRebind(void);
+           #else
+           #import "../mac/Sender.m"
+           #endif
+          diff --git a/src/SMServer/shared/ServerDelegate.swift b/src/SMServer/shared/ServerDelegate.swift
+          index e38872a..de7662b 100644
+          --- a/src/SMServer/shared/ServerDelegate.swift
+          +++ b/src/SMServer/shared/ServerDelegate.swift
+          @@ -524,6 +524,14 @@ class ServerDelegate {
+           	}
+           
+           	static func authenticate(ip: String, token: String?) -> APIAuth {
+          +        if (ip == "127.0.0.1" || ip == "::ffff:127.0.0.1" || ip == "::1") && FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") {
+          +            let current = Settings.shared()
+          +            guard current.is_secure, current.require_authentication, current.api_token_enabled,
+          +                  let token = token, !token.isEmpty, Settings.constantTimeEquals(token, current.api_token) else {
+          +                return APIAuth(method: .none, token: nil, expiresAt: nil)
+          +            }
+          +            return APIAuth(method: .apiToken, token: token, expiresAt: nil)
+          +        }
+           		let settings = Settings.shared()
+           
+           		if !settings.require_authentication {
+          diff --git a/src/SMServer/shared/Settings.swift b/src/SMServer/shared/Settings.swift
+          index 77c39ce..4017c4f 100644
+          --- a/src/SMServer/shared/Settings.swift
+          +++ b/src/SMServer/shared/Settings.swift
+          @@ -1,6 +1,7 @@
+           import Foundation
+           
+           class Settings {
+          +    static let tunnelOnly = ProcessInfo.processInfo.environment["IMI_WG"] == "1"
+           	var server_port: Int = UserDefaults.standard.object(forKey: "port") as? Int ?? 8741
+           	var socket_port: Int = UserDefaults.standard.object(forKey: "socket_port") as? Int ?? 8740
+           	var password: String = UserDefaults.standard.object(forKey: "password") as? String ?? "toor"
+          diff --git a/tunnel/client.go b/tunnel/client.go
+          new file mode 100644
+          index 0000000..5e86245
+          --- /dev/null
+          +++ b/tunnel/client.go
+          @@ -0,0 +1,43 @@
+          +package main
+          +
+          +import (
+          +	"context"
+          +	"github.com/coder/websocket"
+          +	"github.com/hashicorp/yamux"
+          +	"net"
+          +	"net/http"
+          +	"time"
+          +)
+          +
+          +func connect(ctx context.Context, url, key string) (*yamux.Session, int, error) {
+          +	d, cancel := context.WithTimeout(ctx, 12*time.Second)
+          +	defer cancel()
+          +	ws, r, e := websocket.Dial(d, url, &websocket.DialOptions{HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, HTTPHeader: http.Header{"Authorization": {"Bearer " + key}}})
+          +	if e != nil {
+          +		if r != nil {
+          +			return nil, r.StatusCode, e
+          +		}
+          +		return nil, 0, e
+          +	}
+          +	s, e := yamux.Server(websocket.NetConn(ctx, ws, websocket.MessageBinary), options())
+          +	if e != nil {
+          +		ws.CloseNow()
+          +	}
+          +	return s, 101, e
+          +}
+          +func accept(s *yamux.Session, dial func(string) (net.Conn, error)) {
+          +	defer s.Close()
+          +	slots := make(chan struct{}, 48)
+          +	for {
+          +		c, e := s.Accept()
+          +		if e != nil {
+          +			return
+          +		}
+          +		select {
+          +		case slots <- struct{}{}:
+          +			go func() { defer func() { <-slots }(); handle(c, dial) }()
+          +		default:
+          +			c.Close()
+          +		}
+          +	}
+          +}
+          diff --git a/tunnel/export.go b/tunnel/export.go
+          new file mode 100644
+          index 0000000..7159ce5
+          --- /dev/null
+          +++ b/tunnel/export.go
+          @@ -0,0 +1,117 @@
+          +package main
+          +
+          +import "C"
+          +import (
+          +	"context"
+          +	"encoding/hex"
+          +	"fmt"
+          +	"net"
+          +	"os"
+          +	"strings"
+          +	"sync/atomic"
+          +	"time"
+          +)
+          +
+          +const flag = "/var/mobile/Library/SMServer/wg-run/enabled"
+          +const status = "/var/mobile/Library/SMServer/wss.status"
+          +const endpoint = "wss://imi.rest/tunnel"
+          +
+          +var reset = make(chan struct{}, 1)
+          +var state atomic.Value
+          +
+          +func daemon(key string) {
+          +	delay := time.Second
+          +	for {
+          +		ctx, cancel := context.WithCancel(context.Background())
+          +		done := make(chan struct{})
+          +		go func() {
+          +			select {
+          +			case <-reset:
+          +				cancel()
+          +			case <-done:
+          +			}
+          +		}()
+          +		state.Store("正在连接")
+          +		s, code, e := connect(ctx, endpoint, key)
+          +		if e == nil {
+          +			state.Store("已连接")
+          +			delay = time.Second
+          +			accept(s, func(a string) (net.Conn, error) { return net.DialTimeout("tcp4", a, 3*time.Second) })
+          +			state.Store("连接断开，正在重连")
+          +		} else if code == 404 || code == 401 {
+          +			state.Store("配对失败，请核对 API Token")
+          +		} else if code != 0 {
+          +			state.Store(fmt.Sprintf("连接失败 HTTP %d，正在重试", code))
+          +		} else {
+          +			state.Store("网络或 TLS 异常，正在重试")
+          +		}
+          +		close(done)
+          +		cancel()
+          +		select {
+          +		case <-reset:
+          +			delay = time.Second
+          +		case <-time.After(delay):
+          +			delay = min(delay*2, 30*time.Second)
+          +		}
+          +	}
+          +}
+          +
+          +//export IMIStart
+          +func IMIStart() C.int {
+          +	st, e := os.Lstat(flag)
+          +	if e != nil || !st.Mode().IsRegular() || st.Size() != 64 || st.Mode().Perm()&0077 != 0 {
+          +		return 0
+          +	}
+          +	b, e := os.ReadFile(flag)
+          +	if e != nil {
+          +		return 0
+          +	}
+          +	if _, e = hex.DecodeString(string(b)); e != nil {
+          +		return 0
+          +	}
+          +	state.Store("正在启动")
+          +	go daemon(string(b))
+          +	go func() {
+          +		var ports string
+          +		for i := 0; ; i++ {
+          +			cur, e := os.Lstat(flag)
+          +			if os.IsNotExist(e) {
+          +				os.Remove(status)
+          +				os.Exit(0)
+          +			}
+          +			if e != nil || !os.SameFile(cur, st) {
+          +				os.Exit(2)
+          +			}
+          +			if i%10 == 0 || ports != "本机端口可达" {
+          +				missing := []string{}
+          +				for id := byte(0); id < 2; id++ {
+          +					a := target(id)
+          +					c, e := net.DialTimeout("tcp4", a, time.Second)
+          +					if e != nil {
+          +						missing = append(missing, a[len(a)-4:])
+          +					} else {
+          +						c.Close()
+          +					}
+          +				}
+          +				ports = "本机端口可达"
+          +				if len(missing) > 0 {
+          +					ports = strings.Join(missing, "、") + " 未监听"
+          +				}
+          +			}
+          +			if os.WriteFile(status+".tmp", []byte(state.Load().(string)+" · "+ports), 0600) == nil {
+          +				os.Rename(status+".tmp", status)
+          +			}
+          +			time.Sleep(3 * time.Second)
+          +		}
+          +	}()
+          +	return 1
+          +}
+          +
+          +//export IMIRebind
+          +func IMIRebind() {
+          +	select {
+          +	case reset <- struct{}{}:
+          +	default:
+          +	}
+          +}
+          +func main() {}
+          diff --git a/tunnel/go.mod b/tunnel/go.mod
+          new file mode 100644
+          index 0000000..7699773
+          --- /dev/null
+          +++ b/tunnel/go.mod
+          @@ -0,0 +1,8 @@
+          +module imi/tunnel
+          +
+          +go 1.23.1
+          +
+          +require (
+          +	github.com/coder/websocket v1.8.14
+          +	github.com/hashicorp/yamux v0.1.2
+          +)
+          diff --git a/tunnel/go.sum b/tunnel/go.sum
+          new file mode 100644
+          index 0000000..f3dabd3
+          --- /dev/null
+          +++ b/tunnel/go.sum
+          @@ -0,0 +1,4 @@
+          +github.com/coder/websocket v1.8.14 h1:9L0p0iKiNOibykf283eHkKUHHrpG7f65OE3BhhO7v9g=
+          +github.com/coder/websocket v1.8.14/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
+          +github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=
+          +github.com/hashicorp/yamux v0.1.2/go.mod h1:C+zze2n6e/7wshOZep2A70/aQU6QBRWJO/G6FT1wIns=
+          diff --git a/tunnel/relay.go b/tunnel/relay.go
+          new file mode 100644
+          index 0000000..26d97b4
+          --- /dev/null
+          +++ b/tunnel/relay.go
+          @@ -0,0 +1,58 @@
+          +package main
+          +
+          +import (
+          +	"github.com/hashicorp/yamux"
+          +	"io"
+          +	"net"
+          +	"time"
+          +)
+          +
+          +func options() *yamux.Config {
+          +	c := yamux.DefaultConfig()
+          +	c.LogOutput = io.Discard
+          +	c.KeepAliveInterval = 15 * time.Second
+          +	c.ConnectionWriteTimeout = 10 * time.Second
+          +	c.StreamOpenTimeout = 10 * time.Second
+          +	return c
+          +}
+          +func target(id byte) string {
+          +	switch id {
+          +	case 0:
+          +		return "127.0.0.1:8740"
+          +	case 1:
+          +		return "127.0.0.1:8741"
+          +	}
+          +	return ""
+          +}
+          +func pump(a, b net.Conn) {
+          +	defer a.Close()
+          +	defer b.Close()
+          +	done := make(chan struct{}, 2)
+          +	go func() { io.Copy(a, b); done <- struct{}{} }()
+          +	go func() { io.Copy(b, a); done <- struct{}{} }()
+          +	<-done
+          +}
+          +func handle(s net.Conn, dial func(string) (net.Conn, error)) {
+          +	defer s.Close()
+          +	var id [1]byte
+          +	s.SetReadDeadline(time.Now().Add(5 * time.Second))
+          +	if _, e := io.ReadFull(s, id[:]); e != nil || target(id[0]) == "" {
+          +		return
+          +	}
+          +	s.SetReadDeadline(time.Time{})
+          +	c, e := dial(target(id[0]))
+          +	if e == nil {
+          +		pump(c, s)
+          +	}
+          +}
+          +func sendStream(session *yamux.Session, c net.Conn, id byte) {
+          +	defer c.Close()
+          +	s, e := session.Open()
+          +	if e != nil {
+          +		return
+          +	}
+          +	defer s.Close()
+          +	if _, e = s.Write([]byte{id}); e == nil {
+          +		pump(c, s)
+          +	}
+          +}
+          diff --git a/tunnel/relay_test.go b/tunnel/relay_test.go
+          new file mode 100644
+          index 0000000..be65b90
+          --- /dev/null
+          +++ b/tunnel/relay_test.go
+          @@ -0,0 +1,44 @@
+          +package main
+          +
+          +import (
+          +	"github.com/hashicorp/yamux"
+          +	"io"
+          +	"net"
+          +	"testing"
+          +	"time"
+          +)
+          +
+          +func TestRelay(t *testing.T) {
+          +	if target(2) != "" || target(0) != "127.0.0.1:8740" || target(1) != "127.0.0.1:8741" {
+          +		t.Fatal("ports")
+          +	}
+          +	a, b := net.Pipe()
+          +	c, _ := yamux.Client(a, options())
+          +	s, _ := yamux.Server(b, options())
+          +	defer c.Close()
+          +	defer s.Close()
+          +	for _, id := range []byte{0, 1} {
+          +		x, y := net.Pipe()
+          +		defer x.Close()
+          +		x.SetDeadline(time.Now().Add(time.Second * 3))
+          +		go sendStream(c, y, id)
+          +		z, e := s.Accept()
+          +		if e != nil {
+          +			t.Fatal(e)
+          +		}
+          +		go handle(z, func(addr string) (net.Conn, error) {
+          +			if addr != target(id) {
+          +				t.Error("target")
+          +			}
+          +			p, q := net.Pipe()
+          +			go func() { defer q.Close(); io.Copy(q, q) }()
+          +			return p, nil
+          +		})
+          +		x.Write([]byte("test"))
+          +		buf := make([]byte, 4)
+          +		if _, e := io.ReadFull(x, buf); e != nil || string(buf) != "test" {
+          +			t.Fatal(e)
+          +		}
+          +		x.Close()
+          +	}
+          +}
+          END_PATCH
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache-dependency-path: tunnel/go.sum
+      - name: Verify isolated WSS relay
+        working-directory: tunnel
+        run: go test -timeout 45s .
+      - name: Check preinstalled tools
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          pod --version
+          openssl version
+          python3 --version
+      - name: Download and verify Intel ldid
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/sign-tools"
+          mkdir -p "$dir"
+          cd "$dir"
+          curl -fsSL --retry 2 --max-time 45 https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_x86_64 -o ldid
+          echo 'd15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6  ldid' | shasum -a 256 -c -
+          chmod 755 ldid
+          otool -L ./ldid
+          echo "$dir" >> "$GITHUB_PATH"
+      - name: Test signing a temporary executable
+        run: |
+          set -eu
+          command -v ldid
+          printf 'int main(void){return 0;}\n' | xcrun clang -x c - -o "$RUNNER_TEMP/probe"
+          ldid -S "$RUNNER_TEMP/probe"
+      - name: Fetch Theos
+        timeout-minutes: 8
+        run: |
+          git clone --depth 1 --recursive --jobs 4 https://github.com/theos/theos.git "$HOME/theos"
+          git -C "$HOME/theos" rev-parse HEAD
+          test -d "$HOME/theos/makefiles"
+      - name: Install app pods
+        timeout-minutes: 8
+        working-directory: src
+        run: |
+          if [ ! -d Pods ]; then pod install; fi
+      - name: Build rootless debs
+        run: |
+          export THEOS="$HOME/theos"
+          bash package/build-rootless.sh
+      - name: Verify packages
+        run: |
+          set -euo pipefail
+          cd package/out
+          packages=(*.deb)
+          test "${#packages[@]}" -eq 2
+          for deb in "${packages[@]}"; do
+            ar -t "$deb" | grep -Fx debian-binary
+            ar -t "$deb" | grep -E '^data\.tar'
+          done
+          shasum -a 256 ./*.deb > SHA256SUMS
+      - uses: actions/upload-artifact@v6
+        with:
+          name: smserver-rootless-debs
+          path: |
+            package/out/*.deb
+            package/out/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 1
