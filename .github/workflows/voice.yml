@@ -1,0 +1,40 @@
+name: Private SMServer build
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          path: overlay
+      - uses: actions/checkout@v4
+        with:
+          path: gateway
+          repository: ssut/ios-smsserver
+          ref: 139df746501e0f7261a59898ce438a2dc318be93
+          persist-credentials: false
+      - run: git -C gateway apply ../overlay/imi-voice.patch
+      - name: Prepare build tools
+        run: |
+          set -eu
+          xcodebuild -version
+          command -v ldid || brew install ldid
+          command -v pod || brew install cocoapods
+          git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+      - name: Build
+        working-directory: gateway
+        run: |
+          bash package/build-rootless.sh
+          cd package/out
+          packages=(*.deb)
+          test "${#packages[@]}" -eq 2
+          shasum -a 256 *.deb > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: imi-voice
+          path: gateway/package/out/
+          if-no-files-found: error
