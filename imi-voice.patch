@@ -1,0 +1,438 @@
+diff --git a/libsmserver/Tweak.h b/libsmserver/Tweak.h
+index a48a902..eb4443e 100644
+--- a/libsmserver/Tweak.h
++++ b/libsmserver/Tweak.h
+@@ -12,6 +12,8 @@
+ 
+ @interface CKComposition : NSObject
+ + (CKComposition *)composition;
+++ (CKComposition *)audioCompositionWithMediaObject:(id)object;
++- (BOOL)isAudioComposition;
+ - (id)initWithText:(id)arg1 subject:(id)arg2;
+ - (id)compositionByAppendingMediaObject:(id)arg1;
+ - (id)compositionByAppendingText:(id)arg1;
+@@ -118,6 +120,8 @@
+ @end
+ 
+ @interface IMMessageItem : NSObject
++- (void)setThreadIdentifier:(NSString *)identifier;
++- (NSString *)threadIdentifier;
+ - (NSString *)subject;
+ - (NSAttributedString *)body;
+ - (id)sender;
+diff --git a/libsmserver/Tweak.xm b/libsmserver/Tweak.xm
+index 81f64d3..1283bbe 100644
+--- a/libsmserver/Tweak.xm
++++ b/libsmserver/Tweak.xm
+@@ -642,7 +642,7 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+ - (id)handleMethod:(NSString *)method args:(id)args {
+ 	SMSLog(@"event=ipc_method method=%@", method);
+ 	if ([method isEqualToString:@"ping"]) return [self ping];
+-	if ([method isEqualToString:@"sendText"]) return [self sendText:args];
++	if ([method isEqualToString:@"sendText"] || [method isEqualToString:@"sendReply"]) return [self sendText:args];
+ 	if ([method isEqualToString:@"setAllAsRead"]) return [self setAllAsRead:args];
+ 	if ([method isEqualToString:@"sendTapback"]) return [self sendTapback:args];
+ 	if ([method isEqualToString:@"getPinnedChats"]) return [self getPinnedChats];
+@@ -662,7 +662,12 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+ 		unsigned long long caps = [controller respondsToSelector:@selector(processCapabilities)] ? [controller processCapabilities] : 0;
+ 		return @{@"capabilities": @(caps)};
+ 	});
+-	return @{@"version": SMSTweakVersion, @"pid": @(getpid()), @"connected": @(connected), @"capabilities": state[@"capabilities"] ?: @0};
++	return @{@"version": SMSTweakVersion, @"pid": @(getpid()), @"connected": @(connected), @"capabilities": state[@"capabilities"] ?: @0,
++		@"native_voice": @([%c(CKComposition) respondsToSelector:@selector(audioCompositionWithMediaObject:)] &&
++			[%c(CKComposition) instancesRespondToSelector:@selector(isAudioComposition)]),
++		@"reply": @([%c(IMMessage) instancesRespondToSelector:@selector(_imMessageItem)] &&
++			[%c(IMMessageItem) instancesRespondToSelector:@selector(setThreadIdentifier:)] &&
++			[%c(IMMessageItem) instancesRespondToSelector:@selector(threadIdentifier)])};
+ }
+ 
+ - (void)refreshServiceForAddress:(NSString *)address timeout:(double)timeout {
+@@ -843,12 +848,16 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+ 				SMSLog(@"event=conversation_sender_synced");
+ 			}
+ 		}
++		NSString *reply = SMSStringArg(vals, @"reply_to_guid");
++		if (reply.length && (!conversation || ![service isEqualToString:@"iMessage"]))
++			return SMSSendResult(NO, @"reply_unsupported", service, nil);
+ 		NSAttributedString *text = [[NSAttributedString alloc] initWithString:body];
+ 		if (conversation) {
+ 			CKComposition *composition = [%c(CKComposition) composition];
+ 			CKMediaObjectManager *manager = [%c(CKMediaObjectManager) sharedInstance];
+ 			NSUInteger added = 0;
+-			for (id path in attachments) {
++            BOOL voice = NO;
++            for (id path in attachments) {
+ 				if (![path isKindOfClass:[NSString class]]) continue;
+ 				if (![[NSFileManager defaultManager] isReadableFileAtPath:path]) {
+ 					SMSLog(@"event=send_text_attachment_unreadable path=%@", path);
+@@ -859,16 +868,35 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+ 					SMSLog(@"event=send_text_attachment_failed path=%@", path);
+ 					continue;
+ 				}
+-				composition = [composition compositionByAppendingMediaObject:object];
++				if (attachments.count == 1 && !body.length && !subject.length && [service isEqualToString:@"iMessage"] &&
++                    [[path lastPathComponent] isEqualToString:@"iMi.m4a"] &&
++                    [%c(CKComposition) respondsToSelector:@selector(audioCompositionWithMediaObject:)]) {
++                    CKComposition *audio = [%c(CKComposition) audioCompositionWithMediaObject:object];
++                    if ([audio respondsToSelector:@selector(isAudioComposition)] && [audio isAudioComposition]) {
++                        composition = audio;
++                        voice = YES;
++                    }
++                }
++                if (!voice) composition = [composition compositionByAppendingMediaObject:object];
+ 				added++;
+ 			}
+-			if (text.length) composition = [composition compositionByAppendingText:text];
++			if (added != attachments.count) return SMSSendResult(NO, @"attachment_unreadable", service, nil);
++			if (!voice && text.length) composition = [composition compositionByAppendingText:text];
+ 			if (subject.length) [composition setSubject:[[NSAttributedString alloc] initWithString:subject]];
+ 			IMMessage *message = [conversation messageWithComposition:composition];
+ 			if (!message) {
+ 				SMSLog(@"event=send_text_failed reason=message_from_composition_nil");
+ 				return SMSSendResult(NO, @"compose_failed", nil, nil);
+ 			}
++			if (reply.length) {
++				IMMessageItem *item = [message respondsToSelector:@selector(_imMessageItem)] ? [message _imMessageItem] : nil;
++				if (![item respondsToSelector:@selector(setThreadIdentifier:)] || ![item respondsToSelector:@selector(threadIdentifier)])
++					return SMSSendResult(NO, @"reply_unsupported", service, nil);
++				NSString *thread = [@"r:0:0:" stringByAppendingString:reply];
++				[item setThreadIdentifier:thread];
++				if (![[item threadIdentifier] isEqualToString:thread])
++					return SMSSendResult(NO, @"reply_unsupported", service, nil);
++			}
+ 			Class serviceClass = %c(IMServiceImpl);
+ 			id smsService = [serviceClass respondsToSelector:@selector(smsService)] ? [serviceClass smsService] : nil;
+ 			if ([service isEqualToString:@"SMS"] && smsService && [conversation respondsToSelector:@selector(sendMessage:onService:newComposition:)]) {
+@@ -878,8 +906,10 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+ 			}
+ 			NSString *sentFrom = SMSSentFromAddress(chat, message);
+ 			SMSLog(@"event=send_text_dispatched path=composition service=%@ attachments=%lu from=%@ guid=%@", service, (unsigned long)added, sentFrom.length ? SMSAddressType(sentFrom) : @"unknown", [message respondsToSelector:@selector(guid)] ? [message guid] : @"?");
+-			if (attachments.count && !added) return SMSSendResult(NO, @"attachment_unreadable", service, sentFrom);
+-			return SMSSendResult(YES, nil, service, sentFrom);
++			NSMutableDictionary *result = [SMSSendResult(YES, nil, service, sentFrom) mutableCopy];
++			if ([message respondsToSelector:@selector(guid)] && [message guid].length) result[@"guid"] = [message guid];
++			if (added) result[@"media_mode"] = voice ? @"native_voice" : @"attachment";
++			return result;
+ 		}
+ 		if (chat && !attachments.count) {
+ 			Class messageClass = %c(IMMessage);
+@@ -896,7 +926,9 @@ static NSString *SMSSentFromAddress(IMChat *chat, IMMessage *message) {
+ 			[chat sendMessage:message];
+ 			NSString *sentFrom = SMSSentFromAddress(chat, message);
+ 			SMSLog(@"event=send_text_dispatched path=imchat from=%@ guid=%@", sentFrom.length ? SMSAddressType(sentFrom) : @"unknown", [message guid]);
+-			return SMSSendResult(YES, nil, service, sentFrom);
++			NSMutableDictionary *sent = [SMSSendResult(YES, nil, service, sentFrom) mutableCopy];
++			if ([message guid].length) sent[@"guid"] = [message guid];
++			return sent;
+ 		}
+ 		SMSLog(@"event=send_text_failed reason=no_conversation chat=%d conversation=%d", chat != nil, conversation != nil);
+ 		return SMSSendResult(NO, @"no_conversation", nil, nil);
+diff --git a/src/SMServer/ios/Sender.h b/src/SMServer/ios/Sender.h
+index a99f6b4..1e2cd94 100644
+--- a/src/SMServer/ios/Sender.h
++++ b/src/SMServer/ios/Sender.h
+@@ -26,6 +26,7 @@
+ - (BOOL)sendIPCText:(NSString *)body withSubject:(NSString *)subject toAddress:(NSString *)address withAttachments:(NSArray *)paths;
+ - (NSString *)sendTextReturningFailure:(NSString *)body withSubject:(NSString *)subject toAddress:(NSString *)address withAttachments:(NSArray *)paths;
+ - (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths;
++- (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths replyTo:(NSString *)reply;
+ - (NSArray *)getSenders;
+ - (NSDictionary *)getIMessageStatus:(NSArray *)addresses;
+ - (BOOL)markConvoAsRead:(NSString *)chat_id;
+diff --git a/src/SMServer/ios/Sender.m b/src/SMServer/ios/Sender.m
+index 700e4e3..ddab12e 100644
+--- a/src/SMServer/ios/Sender.m
++++ b/src/SMServer/ios/Sender.m
+@@ -148,17 +148,22 @@ static BOOL SMSBoolResult(id result) {
+ }
+ 
+ - (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths {
++	return [self sendText:body subject:subject toAddress:address from:from attachments:paths replyTo:nil];
++}
++
++- (NSDictionary *)sendText:(NSString *)body subject:(NSString *)subject toAddress:(NSString *)address from:(NSString *)from attachments:(NSArray *)paths replyTo:(NSString *)reply {
+ 	NSMutableArray *files = [NSMutableArray array];
+ 	for (id path in paths ?: @[]) {
+ 		if ([path isKindOfClass:[NSString class]]) [files addObject:path];
+ 	}
+ 	NSMutableDictionary *args = [NSMutableDictionary dictionaryWithDictionary:@{@"body": body ?: @"", @"subject": subject ?: @"", @"address": address ?: @"", @"attachment": files}];
+ 	if (from.length) args[@"from"] = from;
+-	id result = SMSCallSpringBoard(@"sendText", args, SMSSendTimeout);
++	if (reply.length) args[@"reply_to_guid"] = reply;
++	id result = SMSCallSpringBoard(reply.length ? @"sendReply" : @"sendText", args, SMSSendTimeout);
+ 	BOOL ok = SMSBoolResult(result);
+ 	NSMutableDictionary *outcome = [NSMutableDictionary dictionaryWithObject:@(ok) forKey:@"ok"];
+ 	if ([result isKindOfClass:[NSDictionary class]]) {
+-		for (NSString *key in @[@"reason", @"service", @"from"]) {
++		for (NSString *key in @[@"reason", @"service", @"from", @"guid", @"media_mode"]) {
+ 			if ([result[key] isKindOfClass:[NSString class]]) outcome[key] = result[key];
+ 		}
+ 	}
+diff --git a/src/SMServer/shared/ChatDelegate.swift b/src/SMServer/shared/ChatDelegate.swift
+index 3041639..af44d05 100644
+--- a/src/SMServer/shared/ChatDelegate.swift
++++ b/src/SMServer/shared/ChatDelegate.swift
+@@ -72,7 +72,9 @@ final class ChatDelegate {
+ 		}
+ 		sqlite3_finalize(statement)
+ 
+-		let columns = names.contains("destination_caller_id") ? ["m.destination_caller_id"] : []
++		let optional = ["destination_caller_id", "date_edited", "date_retracted", "date_delivered",
++			"is_sent", "is_delivered", "error", "is_audio_message", "reply_to_guid", "thread_originator_guid"]
++		let columns = optional.filter { names.contains($0) }.map { "m." + $0 }
+ 		receiving_address_columns = columns
+ 		Const.log("event=message_columns destination_caller_id=\(!columns.isEmpty) total=\(names.count)")
+ 		return columns
+@@ -293,6 +295,23 @@ final class ChatDelegate {
+ 				texts[i]["date_read"] = Int(read)
+ 			}
+ 
++			for key in ["date_edited", "date_retracted", "date_delivered", "error"] {
++				if let raw = texts[i][key] as? String { texts[i][key] = Int(raw) }
++			}
++			for key in ["is_sent", "is_delivered", "is_audio_message"] {
++				if let raw = texts[i][key] as? String { texts[i][key] = raw == "1" }
++			}
++			if texts[i]["is_from_me"] as? Bool == true {
++				let row = texts[i]
++				let status: String
++				if (row["date_read"] as? Int ?? 0) > 0 { status = "read" }
++				else if (row["date_delivered"] as? Int ?? 0) > 0 || row["is_delivered"] as? Bool == true { status = "delivered" }
++				else if (row["error"] as? Int ?? 0) != 0 { status = "failed" }
++				else if row["is_sent"] as? Bool == true { status = "sent" }
++				else { status = row["is_sent"] == nil ? "unknown" : "pending" }
++				texts[i]["delivery_status"] = status
++			}
++
+ 			if let cache = texts[i]["cache_has_attachments"] as? String {
+ 				texts[i]["cache_has_attachments"] = cache == "1"
+ 			}
+@@ -504,6 +523,75 @@ final class ChatDelegate {
+ 		return ret_val
+ 	}
+ 
++	final func gatewayColumns() -> [String]? {
++		var db = createConnection()
++		guard db != nil else { return nil }
++		defer { closeDatabase(&db) }
++		let columns = receivingAddressColumns(db: db)
++		return columns.isEmpty ? nil : columns
++	}
++
++	final func recentDirect(_ destination: String, since: Int64) throws -> [String] {
++		var db = createConnection()
++		guard db != nil else { throw APIError.sendFailed("Database unavailable") }
++		defer { closeDatabase(&db) }
++		let cols = receivingAddressColumns(db: db)
++		guard cols.contains("m.destination_caller_id") else { throw APIError.notFound("Missing destination") }
++		let cutoff = (max(since, Int64(Date().timeIntervalSince1970) - 300) - 978307200) * 1000000000
++		var sql = "SELECT m.guid FROM message m JOIN chat_message_join j ON j.message_id=m.ROWID JOIN chat c ON c.ROWID=j.chat_id WHERE m.is_from_me=0 AND m.service='iMessage' AND c.style=45 AND m.destination_caller_id=? COLLATE NOCASE AND m.date >= \(cutoff) AND m.associated_message_type=0"
++		for col in ["m.date_edited","m.date_retracted"] where cols.contains(col) { sql += " AND coalesce(\(col),0)=0" }
++		sql += " ORDER BY m.date,m.ROWID LIMIT 101"
++		var stmt: OpaquePointer?
++		guard sqlite3_prepare_v2(db,sql,-1,&stmt,nil) == SQLITE_OK else { throw APIError.sendFailed("Replay unavailable") }
++		defer { sqlite3_finalize(stmt) }
++		sqlite3_bind_text(stmt,1,destination,-1,unsafeBitCast(-1,to: sqlite3_destructor_type.self))
++		var ids = [String]()
++		while sqlite3_step(stmt) == SQLITE_ROW {
++			if let raw = sqlite3_column_text(stmt,0) { ids.append(String(cString:raw)) }
++		}
++		return ids
++	}
++
++	final func changeEvents(after cursor: String) throws -> [String: Any] {
++		let parts = cursor.components(separatedBy: ":")
++		guard parts.count == 3, let stamp = Int64(parts[0]), let row = Int64(parts[1]),
++			let kind = Int(parts[2]), stamp >= 0, row >= 0, (0...2).contains(kind) else {
++			throw APIError.badRequest("Invalid event cursor")
++		}
++		var db = createConnection()
++		guard db != nil else { throw APIError.sendFailed("Messages database unavailable") }
++		defer { closeDatabase(&db) }
++		let available = receivingAddressColumns(db: db)
++		var queries = [String]()
++		for (index, column) in ["m.date_edited", "m.date_retracted"].enumerated() where available.contains(column) {
++			queries.append("SELECT \(column) AS stamp, m.ROWID AS mid, \(index + 1) AS kind, m.guid AS guid FROM message m WHERE \(column) > 0 AND \(column) >= \(stamp)")
++		}
++		guard !queries.isEmpty else { throw APIError.notFound("No edit or retraction columns available") }
++		let sql = "SELECT stamp, mid, kind, guid FROM (" + queries.joined(separator: " UNION ALL ") +
++			") WHERE (stamp, mid, kind) > (\(stamp), \(row), \(kind)) ORDER BY stamp, mid, kind LIMIT 101"
++		var statement: OpaquePointer?
++		guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
++			throw APIError.sendFailed("Cannot query message changes")
++		}
++		defer { sqlite3_finalize(statement) }
++		var items = [[String: String]]()
++		var next = cursor
++		var result = sqlite3_step(statement)
++		while result == SQLITE_ROW && items.count < 100 {
++			let date = sqlite3_column_int64(statement, 0)
++			let id = sqlite3_column_int64(statement, 1)
++			let type = sqlite3_column_int(statement, 2)
++			next = "\(date):\(id):\(type)"
++			if let guid = sqlite3_column_text(statement, 3) {
++				items.append(["guid": String(cString: guid), "type": type == 1 ? "edited" : "retracted",
++					"date": String(date), "cursor": next])
++			}
++			result = sqlite3_step(statement)
++		}
++		guard result == SQLITE_DONE || result == SQLITE_ROW else { throw APIError.sendFailed("Message changes unavailable") }
++		return ["items": items, "next_cursor": next, "has_more": result == SQLITE_ROW]
++	}
++
+ 	final func loadMessages(num: String, num_items: Int, offset: Int = 0, from: Int = 0, surrounding: Int? = nil) -> [[String:Any]] {
+ 		/// This loads the latest `num_items` messages from/to `num`, offset by `offset`.
+ 
+@@ -1154,6 +1242,10 @@ final class ChatDelegate {
+ 
+ 		var db = createConnection()
+ 		var contact_db = createConnection(connection_string: Const.contacts_address)
++		defer {
++			if db != nil { closeDatabase(&db) }
++			if contact_db != nil { closeDatabase(&contact_db) }
++		}
+ 		if db == nil || contact_db == nil { return [String:String]() }
+ 
+ 		var text_array: [[String:Any]] = [[String:Any]]()
+@@ -1181,13 +1273,7 @@ final class ChatDelegate {
+ 
+ 		parseTexts(&text_array, db: db, contact_db: contact_db, is_group: (text_array[0]["room_name"] as? String)?.count ?? 0 > 0)
+ 
+-		let text = text_array[0]
+-
+-		Const.log("Closing databases and destroying pointers")
+-		closeDatabase(&db)
+-		closeDatabase(&contact_db)
+-
+-		return text
++		return text_array[0]
+ 	}
+ 
+ 	final func getTapbackInformation(_ tapback: Int32, guid: String) -> [String:Any] {
+diff --git a/src/SMServer/shared/ServerDelegate.swift b/src/SMServer/shared/ServerDelegate.swift
+index e38872a..19dfee5 100644
+--- a/src/SMServer/shared/ServerDelegate.swift
++++ b/src/SMServer/shared/ServerDelegate.swift
+@@ -56,6 +56,8 @@ struct SendOutcome {
+ 	let reason: String?
+ 	let service: String?
+ 	let from: String?
++	var guid: String? = nil
++	var mediaMode: String? = nil
+ 
+ 	var isSenderProblem: Bool {
+ 		return reason?.hasPrefix("sender_") ?? false
+@@ -645,6 +647,12 @@ class ServerDelegate {
+ 			decorated["date_read_unix"] = NSNull()
+ 		}
+ 
++		for key in ["date_delivered", "date_edited", "date_retracted"] {
++			if let value = decorated[key] as? Int, value > 0 {
++				decorated[key + "_unix"] = Const.appleToUnix(Double(value))
++			}
++		}
++
+ 		if let attachments = decorated["attachments"] as? [[String: String]] {
+ 			decorated["attachments"] = attachments.map({ att -> [String: Any] in
+ 				var item: [String: Any] = att
+@@ -1170,6 +1178,50 @@ class ServerDelegate {
+ 		}
+ 
+ 		switch head {
++			case "imi":
++				try requireMethod(method, oneOf: [.get])
++				_ = try requireAuth(req, ip: ip)
++				guard parts.count == 2, parts.last == "replay", let destination = req.query["destination"], !destination.isEmpty,
++					let since = Int64(req.query["since"] ?? ""), since > 0, since <= Int64(Date().timeIntervalSince1970) + 30 else { throw APIError.badRequest("Invalid replay") }
++				let ids = try chat_delegate.recentDirect(destination, since: since)
++				var events = [[String:Any]]()
++				for id in ids.prefix(100) {
++					let text = chat_delegate.getTextByGUID(id)
++					guard let addr = text["destination_caller_id"] as? String, addr.lowercased() == destination.lowercased() else { continue }
++					events.append(["command":"new-message","data":ServerDelegate.decorateMessage(text,chat:chat_delegate.getChatOfText(id))])
++				}
++				sendJSON(res, ["events":events,"truncated":ids.count > 100], extra:cors)
++
++			case "device", "events":
++				try requireMethod(method, oneOf: [.get])
++				_ = try requireAuth(req, ip: ip)
++				guard parts.count == 1 else { throw APIError.notFound("No such endpoint") }
++				if head == "events" {
++					let changes = try chat_delegate.changeEvents(after: req.query["cursor"] ?? "0:0:0")
++					sendJSON(res, changes, extra: cors)
++				} else {
++					let ping = tweakPing()
++					let columns = chat_delegate.gatewayColumns() ?? []
++					let connected = ping?["connected"] as? Bool ?? false
++					let state = Const.getBatteryState()
++					var info = healthInfo()
++					info["ok"] = connected && !columns.isEmpty
++					info["database"] = !columns.isEmpty
++					info["tweak_reachable"] = ping != nil
++					info["daemon_connected"] = connected
++					info["watcher"] = watcherListening()
++					info["battery"] = ["percentage": Const.getBatteryLevel(), "charging": state == .charging || state == .full] as [String: Any]
++					info["capabilities"] = [
++						"replay": columns.contains("m.destination_caller_id"),
++						"native_voice": ping?["native_voice"] as? Bool ?? false,
++						"reply": ping?["reply"] as? Bool ?? false,
++						"edited": columns.contains("m.date_edited"),
++						"retracted": columns.contains("m.date_retracted"),
++						"delivery_status": columns.contains("m.is_delivered") || columns.contains("m.date_delivered")
++					]
++					sendJSON(res, info, extra: cors)
++				}
++
+ 			case "health":
+ 				try requireMethod(method, oneOf: [.get])
+ 				sendJSON(res, healthInfo(), extra: cors)
+@@ -1830,6 +1882,16 @@ class ServerDelegate {
+ 		}
+ 
+ 		var params: [String: Any] = ["text": text, "subject": subject, "chat": chat_id]
++		if body["reply_to_guid"] != nil {
++			guard let guid = body["reply_to_guid"] as? String, UUID(uuidString: guid) != nil,
++				chat_delegate.getChatOfText(guid) == chat_id else {
++				throw APIError.badRequest("reply_to_guid must identify a message in this chat")
++			}
++			guard tweakPing()?["reply"] as? Bool == true else {
++				throw APIError.sendFailed("Native replies unavailable")
++			}
++			params["reply_to_guid"] = guid
++		}
+ 		if !photos.isEmpty {
+ 			params["photos"] = photos.joined(separator: ":")
+ 		}
+@@ -1851,7 +1913,7 @@ class ServerDelegate {
+ 		}
+ 		switch outcome.code {
+ 			case 200:
+-				return ["ok": true, "accepted": true, "chat_id": chat_id, "attachments": files.count + photos.count, "from": ServerDelegate.orNull(outcome.from), "service": ServerDelegate.orNull(outcome.service)]
++				return ["ok": true, "accepted": true, "chat_id": chat_id, "guid": ServerDelegate.orNull(outcome.guid), "media_mode": ServerDelegate.orNull(outcome.mediaMode), "attachments": files.count + photos.count, "from": ServerDelegate.orNull(outcome.from), "service": ServerDelegate.orNull(outcome.service)]
+ 			case 400:
+ 				throw APIError.badRequest("Nothing to send")
+ 			default:
+@@ -2107,7 +2169,11 @@ class ServerDelegate {
+ 			return SendOutcome(code: 400, reason: nil, service: nil, from: nil)
+ 		}
+ 
++		#if os(iOS)
++		let result = ServerDelegate.sender.sendText(body, subject: subject, toAddress: address, from: from.isEmpty ? nil : from, attachments: files, replyTo: params["reply_to_guid"] as? String) ?? [AnyHashable: Any]()
++		#else
+ 		let result = ServerDelegate.sender.sendText(body, subject: subject, toAddress: address, from: from.isEmpty ? nil : from, attachments: files) ?? [AnyHashable: Any]()
++		#endif
+ 		let ok = result["ok"] as? Bool ?? false
+ 		let outcome = SendOutcome(
+ 			code: ok ? 200 : 503,
+@@ -2117,7 +2183,10 @@ class ServerDelegate {
+ 		)
+ 		let code = outcome.isSenderProblem ? 400 : outcome.code
+ 		Const.log("event=message.send.ipc chat=\(address) ok=\(ok) reason=\(outcome.reason ?? "none") service=\(outcome.service ?? "none") from_given=\(!from.isEmpty) from_reported=\(outcome.from != nil) files=\(files.count)")
+-		return SendOutcome(code: code, reason: outcome.reason, service: outcome.service, from: outcome.from)
++		var response = SendOutcome(code: code, reason: outcome.reason, service: outcome.service, from: outcome.from)
++		response.guid = result["guid"] as? String
++		response.mediaMode = result["media_mode"] as? String
++		return response
+ 	}
+ 
+ 	static func sendGetRequest(params: [String:String]) -> (Int, String) {
