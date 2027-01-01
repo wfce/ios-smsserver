@@ -1582,9 +1582,13 @@ jobs:
           tar -xf "$tmp"/data.tar* -C "$tmp/data"
           dylib="$(find "$tmp/data" -name "*.dylib" | head -n 1)"
           test -n "$dylib"
-          strings "$dylib" | grep -q "audioCompositionWithMediaObject:"
-          strings "$dylib" | grep -q "isAudioComposition"
-          strings "$dylib" | grep -q "native_voice"
+          strings "$dylib" > "$tmp/selectors.txt"
+          for symbol in audioCompositionWithMediaObject: isAudioComposition native_voice; do
+            grep -Fq "$symbol" "$tmp/selectors.txt" || {
+              echo "::error::Missing tweak symbol: $symbol"
+              exit 1
+            }
+          done
           rm -rf "$tmp"
           shasum -a 256 ./*.deb > SHA256SUMS
       - uses: actions/upload-artifact@v6
