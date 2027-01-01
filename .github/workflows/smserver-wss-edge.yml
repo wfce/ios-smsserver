@@ -1,4 +1,4 @@
-name: SMServer SE2 WSS Relay 0.10.1
+name: SMServer SE2 WSS Relay 0.10.2 Dual Keepalive
 on:
   workflow_dispatch:
 permissions:
@@ -17,7 +17,7 @@ jobs:
           set -euo pipefail
           git apply --whitespace=nowarn - <<'END_PATCH'
           diff --git a/package/DEBIAN/control b/package/DEBIAN/control
-          index 187f43c..af57487 100644
+          index 187f43c..49bb3c5 100644
           --- a/package/DEBIAN/control
           +++ b/package/DEBIAN/control
           @@ -1,7 +1,7 @@
@@ -25,49 +25,74 @@ jobs:
            Depends: openssl, com.janshai.libsmserver (>= 0.9.3)
            Name: SMServer
           -Version: 0.9.4
-          +Version: 0.10.1
+          +Version: 0.10.2
            Architecture: iphoneos-arm64
            Description: Send texts from your browser!
            Maintainer: June Welker <junewelker@gmail.com>
           diff --git a/package/DEBIAN/postinst b/package/DEBIAN/postinst
-          index 1941752..ea027be 100755
+          index 1941752..02738b4 100755
           --- a/package/DEBIAN/postinst
           +++ b/package/DEBIAN/postinst
-          @@ -41,4 +41,16 @@ log "event=ipc_dir_ready path=${ipc_dir}"
+          @@ -34,6 +34,7 @@ if [ "${identity_valid}" -ne 1 ]; then
+             log "event=cert_generated"
+           fi
+           chmod 0644 "${dir}/cert.der" "${dir}/identity.pfx" "${dir}/smserver_cert_pass.txt"
+          +[ ! -L "$ipc_dir" ] && [ ! -L "$ipc_dir/wg-run" ] && [ ! -L "$ipc_dir/main-run" ] || exit 1
+           mkdir -p "${ipc_dir}"
+           chown mobile:mobile "${ipc_dir}"
+           chmod 0700 "${ipc_dir}"
+          @@ -41,4 +42,31 @@ log "event=ipc_dir_ready path=${ipc_dir}"
            [ -d /var/jb/var/tmp/com.ianwelker.smserver ] || mkdir -p /var/jb/var/tmp/com.ianwelker.smserver
            uicache -p "${dir}" || log "event=uicache_failed"
            log "event=app_registered"
           +mkdir -p "$ipc_dir/wg-run"
           +chown mobile:mobile "$ipc_dir/wg-run"
           +chmod 700 "$ipc_dir/wg-run"
-          +rm -f "$ipc_dir/wg-run/enabled" "$ipc_dir/wss.status"
-          +name=rest.imi.smserver
-          +plist=/var/jb/Library/LaunchDaemons/$name.plist
+          +mkdir -p "$ipc_dir/main-run"
+          +chown mobile:mobile "$ipc_dir/main-run"
+          +chmod 700 "$ipc_dir/main-run"
+          +rm -f "$ipc_dir/wss.status" "$ipc_dir/main.status"
+          +flag="$ipc_dir/wg-run/enabled"
+          +if [ -L "$flag" ]; then
+          +  rm -f "$flag"
+          +elif [ -f "$flag" ]; then
+          +  size=$(wc -c < "$flag")
+          +  if [ "$size" -ge 64 ] && [ "$size" -le 2113 ] && LC_ALL=C grep -Eq '^[0-9a-fA-F]{64}$' "$flag"; then
+          +    mkdir -p "$ipc_dir/main-run/enabled"
+          +  else
+          +    rm -f "$flag"
+          +  fi
+          +fi
           +mkdir -p /var/jb/Library/LaunchDaemons
-          +cp "/var/jb/usr/share/imi/$name.plist" "$plist"
-          +chown root:wheel "$plist"
-          +chmod 644 "$plist"
-          +launchctl bootout "system/$name" 2>/dev/null || true
-          +launchctl bootstrap system "$plist" || launchctl load "$plist"
+          +for name in rest.imi.main rest.imi.smserver; do
+          +  plist=/var/jb/Library/LaunchDaemons/$name.plist
+          +  launchctl bootout "system/$name" 2>/dev/null || true
+          +  cp "/var/jb/usr/share/imi/$name.plist" "$plist"
+          +  chown root:wheel "$plist"
+          +  chmod 644 "$plist"
+          +  launchctl bootstrap system "$plist" || launchctl load "$plist"
+          +done
            exit 0
           diff --git a/package/DEBIAN/prerm b/package/DEBIAN/prerm
           new file mode 100755
-          index 0000000..8c8347c
+          index 0000000..13225b1
           --- /dev/null
           +++ b/package/DEBIAN/prerm
-          @@ -0,0 +1,10 @@
+          @@ -0,0 +1,12 @@
           +#!/var/jb/bin/sh
-          +if [ "$1" = upgrade ]; then
-          +  export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
-          +  launchctl bootout system/rest.imi.smserver 2>/dev/null || true
-          +else
+          +export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+          +for name in rest.imi.main rest.imi.smserver; do
+          +  launchctl bootout "system/$name" 2>/dev/null || true
+          +  rm -f "/var/jb/Library/LaunchDaemons/$name.plist"
+          +done
+          +if [ "$1" != upgrade ]; then
           +  /var/jb/usr/bin/imi-wg off || true
-          +  /var/jb/bin/launchctl bootout system/rest.imi.smserver 2>/dev/null || launchctl bootout system/rest.imi.smserver 2>/dev/null || true
-          +  rm -f /var/jb/Library/LaunchDaemons/rest.imi.smserver.plist
+          +  rmdir /var/mobile/Library/SMServer/main-run/enabled 2>/dev/null || true
+          +  rm -f /var/mobile/Library/SMServer/main.status
           +fi
           +exit 0
           diff --git a/package/build-rootless.sh b/package/build-rootless.sh
-          index a530dfb..a28e1cf 100755
+          index a530dfb..cc358db 100755
           --- a/package/build-rootless.sh
           +++ b/package/build-rootless.sh
           @@ -47,6 +47,17 @@ if [ ! -d "${ROOTDIR}/src/Pods" ]; then
@@ -106,15 +131,36 @@ jobs:
            log "event=app_build_done"
            
            STAGE="${WORK_DIR}/stage"
-          @@ -91,5 +106,8 @@ done
+          @@ -91,5 +106,9 @@ done
            ldid -S"${ROOTDIR}/src/app.entitlements" "${APP}/SMServer"
            log "event=signed path=${APP#${STAGE}}/SMServer entitlements=app.entitlements"
            
           +mkdir -p "$STAGE/var/jb/usr/bin" "$STAGE/var/jb/usr/share/imi"
           +install -m755 "$ROOTDIR/package/imi-wg" "$STAGE/var/jb/usr/bin/imi-wg"
-          +install -m644 "$ROOTDIR/package/rest.imi.smserver.plist" "$STAGE/var/jb/usr/share/imi/"
+          +python3 -I "$ROOTDIR/package/check-daemons.py"
+          +install -m644 "$ROOTDIR/package/rest.imi.main.plist" "$ROOTDIR/package/rest.imi.smserver.plist" "$STAGE/var/jb/usr/share/imi/"
            APP_DEB="$(python3 -I "${ROOTDIR}/package/mkdeb.py" --root "${STAGE}" --debian "${ROOTDIR}/package/DEBIAN" --out-dir "${OUT_DIR}")"
            log "event=done tweak_deb=${OUT_DIR}/$(basename "${TWEAK_DEB}") app_deb=${APP_DEB}"
+          diff --git a/package/check-daemons.py b/package/check-daemons.py
+          new file mode 100644
+          index 0000000..e2e3938
+          --- /dev/null
+          +++ b/package/check-daemons.py
+          @@ -0,0 +1,14 @@
+          +import pathlib, plistlib
+          +root = pathlib.Path(__file__).resolve().parent
+          +for label, env, folder in [('rest.imi.main','IMI_MAIN','main-run'),('rest.imi.smserver','IMI_WG','wg-run')]:
+          +    name = label + '.plist'
+          +    d = plistlib.loads((root/name).read_bytes())
+          +    assert d['Label']==label and d['UserName']=='mobile'
+          +    assert d['EnvironmentVariables'][env]=='1'
+          +    assert d['ProgramArguments']==['/var/jb/Applications/SMServer.app/SMServer','-b']
+          +    assert d['RunAtLoad'] and d['KeepAlive']['SuccessfulExit'] is False
+          +    assert d['QueueDirectories']==['/var/mobile/Library/SMServer/'+folder]
+          +    assert name in (root/'build-rootless.sh').read_text()
+          +    for script in ['postinst','prerm']:
+          +        assert label in (root/'DEBIAN'/script).read_text()
+          +print('dual launchd contracts OK')
           diff --git a/package/imi-wg b/package/imi-wg
           new file mode 100755
           index 0000000..59d2657
@@ -135,6 +181,47 @@ jobs:
           + status) launchctl print "system/$name" ;;
           + *) echo "imi-wg off|status"; exit 1 ;;
           +esac
+          diff --git a/package/rest.imi.main.plist b/package/rest.imi.main.plist
+          new file mode 100644
+          index 0000000..5ee9c04
+          --- /dev/null
+          +++ b/package/rest.imi.main.plist
+          @@ -0,0 +1,34 @@
+          +<?xml version="1.0" encoding="UTF-8"?>
+          +<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          +<plist version="1.0">
+          +<dict>
+          +	<key>EnvironmentVariables</key>
+          +	<dict>
+          +		<key>GOMAXPROCS</key>
+          +		<string>2</string>
+          +		<key>HOME</key>
+          +		<string>/var/mobile</string>
+          +		<key>IMI_MAIN</key>
+          +		<string>1</string>
+          +	</dict>
+          +	<key>GroupName</key>
+          +	<string>mobile</string>
+          +	<key>KeepAlive</key>
+          +    <dict><key>SuccessfulExit</key><false/></dict>
+          +    <key>QueueDirectories</key>
+          +    <array><string>/var/mobile/Library/SMServer/main-run</string></array>
+          +	<key>Label</key>
+          +	<string>rest.imi.main</string>
+          +	<key>ProgramArguments</key>
+          +	<array>
+          +		<string>/var/jb/Applications/SMServer.app/SMServer</string>
+          +		<string>-b</string>
+          +	</array>
+          +	<key>RunAtLoad</key>
+          +	<true/>
+          +	<key>ThrottleInterval</key>
+          +	<integer>10</integer>
+          +	<key>UserName</key>
+          +	<string>mobile</string>
+          +</dict>
+          +</plist>
+          \ No newline at end of file
           diff --git a/package/rest.imi.smserver.plist b/package/rest.imi.smserver.plist
           new file mode 100644
           index 0000000..b5611e5
@@ -251,11 +338,99 @@ jobs:
            					"$(inherited)",
            					"-l\"z\"",
            					"-framework",
+          diff --git a/src/SMServer/ios/ContentView.swift b/src/SMServer/ios/ContentView.swift
+          index 88daebb..a93f066 100644
+          --- a/src/SMServer/ios/ContentView.swift
+          +++ b/src/SMServer/ios/ContentView.swift
+          @@ -148,7 +148,7 @@ final class ServerController: ObservableObject {
+           		refreshNetwork()
+           		refreshStatus()
+           
+          -		if settings.start_on_load {
+          +		if settings.start_on_load && !MainService.enabled {
+           			if canStart {
+           				Const.log("event=ui.server.autostart port=\(settings.server_port)")
+           				start()
+          @@ -167,6 +167,10 @@ final class ServerController: ObservableObject {
+           	}
+           
+           	func start() {
+          +        guard !MainService.enabled, MainService.snapshot() == nil else {
+          +            lastError = "后台守护正在管理服务，请在设置中查看"
+          +            return
+          +        }
+           		guard !isBusy else { return }
+           		guard !isRunning else {
+           			refreshStatus()
+          @@ -202,6 +206,10 @@ final class ServerController: ObservableObject {
+           	}
+           
+           	func stop() {
+          +        guard !MainService.enabled else {
+          +            lastError = "请先在设置中关闭 WSS 和主服务保活"
+          +            return
+          +        }
+           		guard !isBusy, isRunning else { return }
+           
+           		isBusy = true
+          @@ -253,7 +261,9 @@ final class ServerController: ObservableObject {
+           	}
+           
+           	func refreshStatus() {
+          -		let running = server.isRunning()
+          +		let managed = MainService.enabled
+          +        let snapshot = managed ? MainService.snapshot() : nil
+          +        let running = managed ? snapshot != nil : server.isRunning()
+           
+           		if running != isRunning {
+           			isRunning = running
+          @@ -263,12 +273,12 @@ final class ServerController: ObservableObject {
+           		syncRemoteError()
+           
+           		if running {
+          -			let started = server.started_at ?? startedAt ?? Date()
+          +			let started = snapshot?.0 ?? server.started_at ?? startedAt ?? Date()
+           			if started != startedAt {
+           				startedAt = started
+           			}
+           
+          -			let clients = server.connectedClientCount()
+          +			let clients = snapshot?.1 ?? server.connectedClientCount()
+           			if clients != clientCount {
+           				clientCount = clients
+           			}
+          @@ -290,7 +300,7 @@ final class ServerController: ObservableObject {
+           				uptimeText = ""
+           			}
+           
+          -			stopTimers()
+          +			if managed { startTimers() } else { stopTimers() }
+           		}
+           	}
+           
+          @@ -730,7 +740,7 @@ struct ContentView: View {
+           						} else {
+           							Image(systemName: controller.isRunning ? "stop.fill" : "play.fill")
+           						}
+          -						Text(controller.isRunning ? "Stop server" : "Start server")
+          +						Text(MainService.enabled ? (controller.isRunning ? "后台守护中" : "等待后台守护") : (controller.isRunning ? "Stop server" : "Start server"))
+           							.fontWeight(.semibold)
+           					}
+           					.frame(maxWidth: .infinity)
+          @@ -739,7 +749,7 @@ struct ContentView: View {
+           				.buttonStyle(.borderedProminent)
+           				.controlSize(.large)
+           				.tint(controller.isRunning ? .red : .green)
+          -				.disabled(controller.isBusy || (!controller.isRunning && !controller.canStart))
+          +				.disabled(MainService.enabled || controller.isBusy || (!controller.isRunning && !controller.canStart))
+           			}
+           			.padding(.vertical, 8)
+           		}
           diff --git a/src/SMServer/ios/SettingsView.swift b/src/SMServer/ios/SettingsView.swift
-          index e4e7603..386c98a 100644
+          index e4e7603..80ae213 100644
           --- a/src/SMServer/ios/SettingsView.swift
           +++ b/src/SMServer/ios/SettingsView.swift
-          @@ -1,5 +1,93 @@
+          @@ -1,5 +1,118 @@
            import SwiftUI
            import UIKit
           +import CryptoKit
@@ -290,6 +465,24 @@ jobs:
           +        }
           +        change(on)
           +    }
+          +    @State private var managed = MainService.enabled
+          +    private func manage(_ on: Bool) {
+          +        guard !controller.isBusy else { notice = "请等待服务操作完成"; return }
+          +        let fm = FileManager.default
+          +        do {
+          +            if on {
+          +                guard !controller.server.isRunning() else { notice = "请先在首页停止普通服务，再开启保活"; return }
+          +                guard MainService.allowed(Settings.shared()) else { notice = "请启用 TLS、身份验证、API Token，并使用 8741 和 8740"; return }
+          +                try fm.createDirectory(atPath: MainService.flag, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+          +            } else {
+          +                guard !enabled else { notice = "请先关闭 WSS 反向隧道"; return }
+          +                guard rmdir(MainService.flag) == 0 else { throw CocoaError(.fileWriteUnknown) }
+          +            }
+          +            managed = on
+          +            controller.refreshStatus()
+          +            notice = on ? "已启用主服务保活" : "已关闭保活，普通服务可在首页启动"
+          +        } catch { notice = "无法更新守护开关，请检查安装权限" }
+          +    }
           +    private func change(_ on: Bool) {
           +        let fm = FileManager.default
           +        do {
@@ -312,7 +505,14 @@ jobs:
           +    }
           +    var body: some View {
           +        Section(header: Text("iMi 安全连接")) {
-          +            Text("WSS 地址").font(.caption).foregroundColor(.secondary)
+          +            Group {
+          +                Toggle("主服务自动启动与保活", isOn: Binding(get: { managed }, set: manage))
+          +                if managed {
+          +                    Text(controller.isRunning ? "后台守护运行中，退出应用不影响服务" : "等待守护启动。若持续未启动，请检查越狱状态和服务配置。")
+          +                        .font(.footnote).foregroundColor(.secondary)
+          +                }
+          +                Text("WSS 地址").font(.caption).foregroundColor(.secondary)
+          +            }
           +            TextField(Self.standard, text: $address)
           +                .keyboardType(.URL)
           +                .textInputAutocapitalization(.never)
@@ -349,7 +549,7 @@ jobs:
            
            struct SettingsView: View {
            	@Environment(\.dismiss) private var dismiss
-          @@ -23,7 +111,10 @@ struct SettingsView: View {
+          @@ -23,7 +136,10 @@ struct SettingsView: View {
            	var body: some View {
            		NavigationView {
            			Form {
@@ -362,13 +562,58 @@ jobs:
            				webInterfaceSection
            				apiSection
           diff --git a/src/SMServer/ios/entry.swift b/src/SMServer/ios/entry.swift
-          index 1b1aa02..ea98e42 100644
+          index 1b1aa02..bf6de04 100644
           --- a/src/SMServer/ios/entry.swift
           +++ b/src/SMServer/ios/entry.swift
-          @@ -1,8 +1,11 @@
+          @@ -1,8 +1,56 @@
            import Foundation
            import UIKit
           +import Network
+          +
+          +enum MainService {
+          +    static let flag = "/var/mobile/Library/SMServer/main-run/enabled"
+          +    static let status = URL(fileURLWithPath: "/var/mobile/Library/SMServer/main.status")
+          +    static var enabled: Bool { FileManager.default.fileExists(atPath: flag) }
+          +    static func allowed(_ s: Settings) -> Bool {
+          +        s.is_secure && s.require_authentication && s.api_token_enabled &&
+          +        s.api_token.count >= 16 && s.socket_port == 8740 && s.server_port == 8741
+          +    }
+          +    static func snapshot() -> (Date, Int)? {
+          +        guard let data = try? Data(contentsOf: status),
+          +              let values = try? JSONDecoder().decode([Double].self, from: data),
+          +              values.count == 3, abs(Date().timeIntervalSince1970 - values[0]) < 9,
+          +              values[2] >= 0, values[2] < 1000000 else { return nil }
+          +        return (Date(timeIntervalSince1970: values[1]), Int(values[2]))
+          +    }
+          +    private static var watchdog: DispatchSourceTimer?
+          +    static func run() -> Never {
+          +        guard enabled else { exit(0) }
+          +        guard let token = UserDefaults.standard.string(forKey: "api_token"), token.count >= 16 else { exit(1) }
+          +        let settings = Settings.shared()
+          +        guard allowed(settings), settings.api_token == token else { exit(1) }
+          +        settings.override_no_wifi = true
+          +        settings.reload_on_network_change = false
+          +        let server = ServerDelegate()
+          +        guard server.startServers().0 else { exit(1) }
+          +        let started = Date().timeIntervalSince1970
+          +        let timer = DispatchSource.makeTimerSource(queue: .main)
+          +        timer.schedule(deadline: .now(), repeating: .seconds(2))
+          +        timer.setEventHandler {
+          +            if !enabled || !server.isRunning() {
+          +                server.stopServers()
+          +                try? FileManager.default.removeItem(at: status)
+          +                exit(enabled ? 1 : 0)
+          +            }
+          +            let values = [Date().timeIntervalSince1970, started, Double(server.connectedClientCount())]
+          +            if let data = try? JSONEncoder().encode(values) {
+          +                try? data.write(to: status, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+          +            }
+          +        }
+          +        watchdog = timer
+          +        timer.resume()
+          +        dispatchMain()
+          +    }
+          +}
            
            @main
            struct MainApp {
@@ -377,12 +622,13 @@ jobs:
            	static func main() throws {
            		if CommandLine.argc > 1 {
            			MainApp.setUpSignalHandlers()
-          @@ -10,7 +13,25 @@ struct MainApp {
+          @@ -10,7 +58,26 @@ struct MainApp {
            			var token: Int32 = 0
            			memorystatus_control(UInt32(5), getpid(), 500, &token, 0)
            
           -			let sets = Settings.shared()
-          +			if Settings.tunnelOnly {
+          +			if ProcessInfo.processInfo.environment["IMI_MAIN"] == "1" { MainService.run() }
+          +            if Settings.tunnelOnly {
           +                #if IMI_WG_BUILD
           +                let file = "/var/mobile/Library/SMServer/wss"
           +                guard FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") else { exit(0) }
