@@ -1,4 +1,4 @@
-name: SMServer SE2 WireGuard Auto Scan
+name: SMServer SE2 WireGuard Relay
 on:
   workflow_dispatch:
 permissions:
@@ -17,7 +17,7 @@ jobs:
           set -euo pipefail
           git apply --whitespace=nowarn - <<'END_PATCH'
           diff --git a/package/DEBIAN/control b/package/DEBIAN/control
-          index 187f43c..dec2ee4 100644
+          index 187f43c..003cc9b 100644
           --- a/package/DEBIAN/control
           +++ b/package/DEBIAN/control
           @@ -1,7 +1,7 @@
@@ -25,7 +25,7 @@ jobs:
            Depends: openssl, com.janshai.libsmserver (>= 0.9.3)
            Name: SMServer
           -Version: 0.9.4
-          +Version: 0.9.7
+          +Version: 0.9.8
            Architecture: iphoneos-arm64
            Description: Send texts from your browser!
            Maintainer: June Welker <junewelker@gmail.com>
@@ -66,7 +66,7 @@ jobs:
           +fi
           +exit 0
           diff --git a/package/build-rootless.sh b/package/build-rootless.sh
-          index a530dfb..77c040a 100755
+          index a530dfb..a28e1cf 100755
           --- a/package/build-rootless.sh
           +++ b/package/build-rootless.sh
           @@ -47,6 +47,17 @@ if [ ! -d "${ROOTDIR}/src/Pods" ]; then
@@ -116,7 +116,7 @@ jobs:
            log "event=done tweak_deb=${OUT_DIR}/$(basename "${TWEAK_DEB}") app_deb=${APP_DEB}"
           diff --git a/package/imi-wg b/package/imi-wg
           new file mode 100755
-          index 0000000..c7582eb
+          index 0000000..6e3141e
           --- /dev/null
           +++ b/package/imi-wg
           @@ -0,0 +1,26 @@
@@ -141,7 +141,7 @@ jobs:
           +   launchctl bootstrap system "$plist"
           +   ;;
           + off)
-          +   rm -f "$dir/wg-run/enabled" "$dir/wg.conf.online"
+          +   rm -f "$dir/wg-run/enabled" "$dir/wg.conf.online" "$dir/wg.conf.status"
           +   ;;
           + status) launchctl print "system/$name" ;;
           + *) echo "imi-wg on|off|status"; exit 1 ;;
@@ -238,32 +238,11 @@ jobs:
            					"$(inherited)",
            					"-l\"z\"",
            					"-framework",
-          diff --git a/src/SMServer/ios/ContentView.swift b/src/SMServer/ios/ContentView.swift
-          index 88daebb..221854b 100644
-          --- a/src/SMServer/ios/ContentView.swift
-          +++ b/src/SMServer/ios/ContentView.swift
-          @@ -148,7 +148,7 @@ final class ServerController: ObservableObject {
-           		refreshNetwork()
-           		refreshStatus()
-           
-          -		if settings.start_on_load {
-          +		if settings.start_on_load && !EmbeddedWG.enabled {
-           			if canStart {
-           				Const.log("event=ui.server.autostart port=\(settings.server_port)")
-           				start()
-          @@ -167,6 +167,7 @@ final class ServerController: ObservableObject {
-           	}
-           
-           	func start() {
-          +        guard !EmbeddedWG.enabled else { lastError = "内置 WireGuard 已启用，请在设置中管理。"; return }
-           		guard !isBusy else { return }
-           		guard !isRunning else {
-           			refreshStatus()
           diff --git a/src/SMServer/ios/SettingsView.swift b/src/SMServer/ios/SettingsView.swift
-          index e4e7603..6c86737 100644
+          index e4e7603..40b78b0 100644
           --- a/src/SMServer/ios/SettingsView.swift
           +++ b/src/SMServer/ios/SettingsView.swift
-          @@ -1,5 +1,129 @@
+          @@ -1,5 +1,138 @@
            import SwiftUI
            import UIKit
           +import UniformTypeIdentifiers
@@ -339,14 +318,18 @@ jobs:
           +        let flag = "/var/mobile/Library/SMServer/wg-run/enabled"
           +        do {
           +            if on {
-          +                guard !controller.isBusy, !controller.isRunning else { notice = "请先在首页停止普通服务。"; return }
+          +                guard controller.isRunning, !controller.isBusy else { notice = "请先在首页启动 SMServer，再开启隧道。"; return }
+          +                let settings = Settings.shared()
+          +                guard settings.server_port == 8741, settings.socket_port == 8740 else { notice = "请使用 HTTPS 8741 和 WebSocket 8740。"; return }
+          +                guard settings.is_secure, settings.require_authentication, settings.api_token_enabled else { notice = "请先启用 TLS、身份验证和 API Token。"; return }
+          +                try? fm.removeItem(atPath: file + ".status")
           +                try? fm.removeItem(atPath: file + ".online")
           +                try Data([1]).write(to: URL(fileURLWithPath: flag), options: .atomic)
           +            } else {
           +                try fm.removeItem(atPath: flag)
           +            }
           +            enabled = on
-          +            notice = on ? "" : "已请求停止，几秒后可切回普通模式。"
+          +            notice = on ? "" : "隧道正在关闭，SMServer 保持运行。"
           +        } catch { notice = "无法更新开关，请检查安装状态。" }
           +    }
           +
@@ -375,16 +358,21 @@ jobs:
           +                        save(try Data(contentsOf: url))
           +                    } catch { notice = "未读取文件，原配置未变。" }
           +                }
-          +            Toggle("仅转发 SMServer", isOn: Binding(get: { enabled }, set: change))
+          +            Toggle("启用独立转发隧道", isOn: Binding(get: { enabled }, set: change))
           +                .disabled(!configured && !enabled)
           +            if enabled {
           +                TimelineView(.periodic(from: Date(), by: 3)) { context in
-          +                    let attrs = try? fm.attributesOfItem(atPath: file + ".online")
+          +                    let path = file + ".status"
+          +                    let attrs = try? fm.attributesOfItem(atPath: path)
           +                    let date = attrs?[.modificationDate] as? Date ?? Date.distantPast
-          +                    Text(context.date.timeIntervalSince(date) < 10 ? "近期握手成功" : "等待握手，请检查网络和配置")
+          +                    let message = try? String(contentsOfFile: path, encoding: .utf8)
+          +                    let flagAttrs = try? fm.attributesOfItem(atPath: "/var/mobile/Library/SMServer/wg-run/enabled")
+          +                    let since = flagAttrs?[.modificationDate] as? Date ?? Date.distantPast
+          +                    Text(controller.isRunning ? "SMServer：运行中" : "SMServer：未运行，请在首页启动")
+          +                    Text(context.date.timeIntervalSince(date) < 12 ? (message ?? "读取状态中") : (context.date.timeIntervalSince(since) < 25 ? "隧道正在启动" : "隧道进程未响应，请检查后台服务"))
           +                }
           +            }
-          +            Text(notice.isEmpty ? "仅 HTTPS 8741 和 WebSocket 8740，不占用系统 VPN。启用前请停止普通服务和原隧道。" : notice)
+          +            Text(notice.isEmpty ? "保持首页服务运行，仅转发 8741 和 8740。请先关闭系统 WireGuard 中的同一隧道及按需连接。" : notice)
           +                .font(.footnote).foregroundColor(.secondary)
           +        }
           +    }
@@ -393,7 +381,7 @@ jobs:
            
            struct SettingsView: View {
            	@Environment(\.dismiss) private var dismiss
-          @@ -23,7 +147,10 @@ struct SettingsView: View {
+          @@ -23,7 +156,10 @@ struct SettingsView: View {
            	var body: some View {
            		NavigationView {
            			Form {
@@ -406,10 +394,10 @@ jobs:
            				webInterfaceSection
            				apiSection
           diff --git a/src/SMServer/ios/entry.swift b/src/SMServer/ios/entry.swift
-          index 1b1aa02..77f1891 100644
+          index 1b1aa02..f2465dc 100644
           --- a/src/SMServer/ios/entry.swift
           +++ b/src/SMServer/ios/entry.swift
-          @@ -1,11 +1,14 @@
+          @@ -1,8 +1,11 @@
            import Foundation
            import UIKit
           +import Network
@@ -417,53 +405,37 @@ jobs:
            @main
            struct MainApp {
           +    static let monitor = NWPathMonitor()
+          +    private static var seenPath = false
            	static func main() throws {
            		if CommandLine.argc > 1 {
-          -			MainApp.setUpSignalHandlers()
-          +			if Settings.tunnelOnly && !FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") { exit(0) }
-          +            MainApp.setUpSignalHandlers()
-           
+           			MainApp.setUpSignalHandlers()
+          @@ -10,7 +13,25 @@ struct MainApp {
            			var token: Int32 = 0
            			memorystatus_control(UInt32(5), getpid(), 500, &token, 0)
-          @@ -18,7 +21,17 @@ struct MainApp {
-           				exit(0)
-           			}
            
-          -			guard let ip_address = Const.getWiFiAddress() else {
+          -			let sets = Settings.shared()
           +			if Settings.tunnelOnly {
-          +                sets.server_port = 8741
-          +                sets.socket_port = 8740
-          +                sets.reload_on_network_change = false
-          +                sets.run_remote = false
-          +                sets.require_authentication = true
-          +                sets.api_token_enabled = true
-          +                sets.is_secure = true
-          +                sets.run_web_interface = false
-          +            }
-          +            guard let ip_address = (Settings.tunnelOnly ? "127.0.0.1" : Const.getWiFiAddress()) else {
-           				print("Sorry, it appears you aren't connected to the internet. Please connect and try again")
-           				exit(1)
-           			}
-          @@ -29,6 +42,19 @@ struct MainApp {
-           			let success = server.startServers()
-           
-           			if success.0 {
-          +                if Settings.tunnelOnly {
-          +                    #if IMI_WG_BUILD
-          +                    let profile = "/var/mobile/Library/SMServer/wg.conf"
-          +                    try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: profile)
-          +                    guard IMIStart() == 1 else { exit(2) }
-          +                    monitor.pathUpdateHandler = { path in
-          +                        if path.status == .satisfied { IMIRebind() }
-          +                    }
-          +                    monitor.start(queue: DispatchQueue(label: "imi.path"))
-          +                    #else
+          +                #if IMI_WG_BUILD
+          +                let file = "/var/mobile/Library/SMServer/wg.conf"
+          +                guard FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") else { exit(0) }
+          +                guard IMIStart() == 1 else {
+          +                    try? Data("启动失败，请检查配置及文件权限".utf8).write(to: URL(fileURLWithPath: file + ".status"), options: .atomic)
           +                    exit(2)
-          +                    #endif
           +                }
-           				print("\(Const.col)34m==>\(Const.col)0m Success!\(Const.col)1m")
-           				if sets.cli_background {
-           					print("\(Const.col)0mServer will now run in the background until you kill it")
+          +                monitor.pathUpdateHandler = { path in
+          +                    defer { MainApp.seenPath = true }
+          +                    if MainApp.seenPath && path.status == .satisfied { IMIRebind() }
+          +                }
+          +                monitor.start(queue: DispatchQueue(label: "imi.path"))
+          +                dispatchMain()
+          +                #else
+          +                exit(2)
+          +                #endif
+          +            }
+          +            let sets = Settings.shared()
+           			sets.parseArgs()
+           
+           			guard !sets.show_help else {
           diff --git a/src/SMServer/shared/SMServer-Bridging-Header.h b/src/SMServer/shared/SMServer-Bridging-Header.h
           index b6e5668..31ad0cc 100644
           --- a/src/SMServer/shared/SMServer-Bridging-Header.h
@@ -481,25 +453,17 @@ jobs:
            #import "../mac/Sender.m"
            #endif
           diff --git a/src/SMServer/shared/ServerDelegate.swift b/src/SMServer/shared/ServerDelegate.swift
-          index e38872a..a4ac103 100644
+          index e38872a..de7662b 100644
           --- a/src/SMServer/shared/ServerDelegate.swift
           +++ b/src/SMServer/shared/ServerDelegate.swift
-          @@ -360,7 +360,8 @@ class ServerDelegate {
-           			connectRemote(attempt: 0)
-           		}
-           
-          -		_ = server.startListening(nil, portNumber: UInt(settings.server_port))
-          +		_ = server.startListening(nil, portNumber: UInt(settings.server_port), interface: Settings.tunnelOnly ? "127.0.0.1" : nil)
-          +        if Settings.tunnelOnly && !server.isListening { exit(2) }
-           		socket.startServer(port: settings.socket_port)
-           
-           		self.did_start = true
-          @@ -524,6 +525,12 @@ class ServerDelegate {
+          @@ -524,6 +524,14 @@ class ServerDelegate {
            	}
            
            	static func authenticate(ip: String, token: String?) -> APIAuth {
-          +        if Settings.tunnelOnly {
-          +            guard let token = token, !token.isEmpty, Settings.constantTimeEquals(token, Settings.shared().api_token) else {
+          +        if (ip == "127.0.0.1" || ip == "::ffff:127.0.0.1" || ip == "::1") && FileManager.default.fileExists(atPath: "/var/mobile/Library/SMServer/wg-run/enabled") {
+          +            let current = Settings.shared()
+          +            guard current.is_secure, current.require_authentication, current.api_token_enabled,
+          +                  let token = token, !token.isEmpty, Settings.constantTimeEquals(token, current.api_token) else {
           +                return APIAuth(method: .none, token: nil, expiresAt: nil)
           +            }
           +            return APIAuth(method: .apiToken, token: token, expiresAt: nil)
@@ -519,40 +483,12 @@ jobs:
            	var server_port: Int = UserDefaults.standard.object(forKey: "port") as? Int ?? 8741
            	var socket_port: Int = UserDefaults.standard.object(forKey: "socket_port") as? Int ?? 8740
            	var password: String = UserDefaults.standard.object(forKey: "password") as? String ?? "toor"
-          diff --git a/src/SMServer/shared/SocketDelegate.swift b/src/SMServer/shared/SocketDelegate.swift
-          index c498f8e..9e97c5e 100644
-          --- a/src/SMServer/shared/SocketDelegate.swift
-          +++ b/src/SMServer/shared/SocketDelegate.swift
-          @@ -18,7 +18,8 @@ class SocketDelegate : ServerWebSocketDelegate {
-           		   let identity = CertificateIdentity(p12URL: identity_url, passphrase: settings.cert_pass) {
-           			self.server = Server(identity: identity, caCertificates: [cert])
-           		} else {
-          -			if settings.is_secure {
-          +			if Settings.tunnelOnly { exit(2) }
-          +            if settings.is_secure {
-           				Const.log("event=socket.tls.unavailable fallback=plain", warning: true)
-           			}
-           			self.server = Server()
-          @@ -27,10 +28,11 @@ class SocketDelegate : ServerWebSocketDelegate {
-           		server?.webSocketDelegate = self
-           
-           		do {
-          -			try server?.start(port: port)
-          +			try server?.start(port: port, interface: Settings.tunnelOnly ? "127.0.0.1" : nil)
-           			Const.log("event=socket.started port=\(port) secure=\(settings.is_secure)")
-           		} catch {
-          -			Const.log("event=socket.start.failed port=\(port) error=\(error)", warning: true)
-          +			if Settings.tunnelOnly { exit(2) }
-          +            Const.log("event=socket.start.failed port=\(port) error=\(error)", warning: true)
-           		}
-           	}
-           
           diff --git a/tunnel/export.go b/tunnel/export.go
           new file mode 100644
-          index 0000000..34bdfb3
+          index 0000000..6cbbf25
           --- /dev/null
           +++ b/tunnel/export.go
-          @@ -0,0 +1,121 @@
+          @@ -0,0 +1,136 @@
           +//go:build cgo
           +
           +package main
@@ -598,6 +534,27 @@ jobs:
           +	return 0
           +}
           +
+          +func relayState(wg, ports bool) string {
+          +	s := "等待握手"
+          +	if wg {
+          +		s = "已握手"
+          +	}
+          +	if ports {
+          +		return s + " · 本机端口可达"
+          +	}
+          +	return s + " · 请检查本机服务端口"
+          +}
+          +func portsReady() bool {
+          +	for _, p := range []string{"8740", "8741"} {
+          +		c, e := net.DialTimeout("tcp4", "127.0.0.1:"+p, time.Second)
+          +		if e != nil {
+          +			return false
+          +		}
+          +		c.Close()
+          +	}
+          +	return true
+          +}
+          +
           +//export IMIStart
           +func IMIStart() C.int {
           +	mu.Lock()
@@ -631,31 +588,25 @@ jobs:
           +	}
           +	active = d
           +	go func() {
-          +		for range time.Tick(3 * time.Second) {
+          +		var checked time.Time
+          +		var ready bool
+          +		for ; ; time.Sleep(3 * time.Second) {
           +			next, err := os.Stat("/var/mobile/Library/SMServer/wg-run/enabled")
-          +			if err == nil && !os.SameFile(flag, next) {
-          +				os.Exit(2)
-          +			}
           +			if os.IsNotExist(err) {
-          +				os.Remove(profile + ".online")
+          +				os.Remove(profile + ".status")
           +				os.Exit(0)
           +			}
-          +			state, err := d.IpcGet()
-          +			if err == nil && recent(state, time.Now().Unix()) {
-          +				os.WriteFile(profile+".online", []byte("1"), 0600)
-          +			} else {
-          +				os.Remove(profile + ".online")
+          +			if err != nil || !os.SameFile(flag, next) {
+          +				os.Exit(2)
           +			}
-          +		}
-          +	}()
-          +	go func() {
-          +		for range time.Tick(30 * time.Second) {
-          +			for _, p := range []string{"8740", "8741"} {
-          +				c, e := net.DialTimeout("tcp4", "127.0.0.1:"+p, 3*time.Second)
-          +				if e != nil {
-          +					os.Exit(2)
-          +				}
-          +				c.Close()
+          +			if !ready || time.Since(checked) >= 30*time.Second {
+          +				ready = portsReady()
+          +				checked = time.Now()
+          +			}
+          +			state, err := d.IpcGet()
+          +			msg := relayState(err == nil && recent(state, time.Now().Unix()), ready)
+          +			if os.WriteFile(profile+".status.tmp", []byte(msg), 0600) == nil {
+          +				os.Rename(profile+".status.tmp", profile+".status")
           +			}
           +		}
           +	}()
@@ -1087,14 +1038,47 @@ jobs:
           +}
           diff --git a/tunnel/settings_test.go b/tunnel/settings_test.go
           new file mode 100644
-          index 0000000..dfdc946
+          index 0000000..eea0b13
           --- /dev/null
           +++ b/tunnel/settings_test.go
-          @@ -0,0 +1,12 @@
+          @@ -0,0 +1,45 @@
           +package main
           +
-          +import "testing"
+          +import (
+          +	"os"
+          +	"strings"
+          +	"testing"
+          +)
           +
+          +func TestSeparateService(t *testing.T) {
+          +	read := func(name string) string {
+          +		b, e := os.ReadFile("../src/SMServer/ios/" + name + ".swift")
+          +		if e != nil {
+          +			t.Fatal(e)
+          +		}
+          +		return string(b)
+          +	}
+          +	entry := read("entry")
+          +	if !strings.Contains(entry, "dispatchMain()") || strings.Index(entry, "IMIStart()") < 0 || strings.Index(entry, "IMIStart()") > strings.Index(entry, "ServerDelegate()") {
+          +		t.Fatal("daemon starts another server")
+          +	}
+          +	if strings.Contains(read("ContentView"), "EmbeddedWG.enabled") || strings.Contains(read("SettingsView"), "!controller.isRunning") {
+          +		t.Fatal("service and tunnel mutually exclusive")
+          +	}
+          +}
+          +
+          +func TestRelayState(t *testing.T) {
+          +	for _, v := range []struct {
+          +		wg, ports bool
+          +		want      string
+          +	}{
+          +		{true, true, "已握手 · 本机端口可达"}, {true, false, "已握手 · 请检查本机服务端口"}, {false, true, "等待握手 · 本机端口可达"}, {false, false, "等待握手 · 请检查本机服务端口"},
+          +	} {
+          +		if relayState(v.wg, v.ports) != v.want {
+          +			t.Fatal(v)
+          +		}
+          +	}
+          +}
           +func TestSettings(t *testing.T) {
           +	if recent("last_handshake_time_sec=0\n", 100) || recent("last_handshake_time_sec=100\n", 300) || !recent("last_handshake_time_sec=100\n", 110) {
           +		t.Fatal("handshake")
