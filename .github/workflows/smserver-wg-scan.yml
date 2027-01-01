@@ -82,7 +82,7 @@ jobs:
           + export CGO_CFLAGS="-isysroot $(xcrun --sdk iphoneos --show-sdk-path) -arch arm64 -miphoneos-version-min=15.0"
           + export CGO_LDFLAGS="${CGO_CFLAGS}"
           + go build -mod=readonly -trimpath -buildmode=c-archive -o "$IMI_ARCHIVE" .
-          + xcrun lipo -verify_arch arm64 "$IMI_ARCHIVE"
+          + xcrun lipo "$IMI_ARCHIVE" -verify_arch arm64
           +)
            ARCHIVE="${WORK_DIR}/SMServer.xcarchive"
            log "event=app_build_start archive=${ARCHIVE}"
