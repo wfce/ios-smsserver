@@ -18,13 +18,45 @@ jobs:
           ref: 139df746501e0f7261a59898ce438a2dc318be93
           persist-credentials: false
       - run: git -C gateway apply ../overlay/imi-voice.patch
-      - name: Prepare build tools
+      - name: Check runner and SDK
         run: |
           set -eu
           xcodebuild -version
-          command -v ldid || brew install ldid
-          command -v pod || brew install cocoapods
-          git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+          xcrun --sdk iphoneos --show-sdk-path
+          python3 --version
+          openssl version
+          pod --version
+      - name: Install verified Procursus ldid
+        timeout-minutes: 3
+        run: |
+          set -eu
+          arch=$(uname -m)
+          case "$arch" in
+            arm64) digest=99b8c3052c188184e259b9c512f8ceb7c40ca89e44c99bb96b38c4bd635ff4df ;;
+            x86_64) digest=d15baf446b7908b202210f3d852e8ba794c6fba4d7f83fe55f9db89b2a2ff9f6 ;;
+            *) exit 1 ;;
+          esac
+          mkdir -p "$RUNNER_TEMP/imi-tools"
+          cd "$RUNNER_TEMP/imi-tools"
+          curl -fsSL --retry 2 --max-time 45 "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_$arch" -o ldid
+          echo "$digest  ldid" | shasum -a 256 -c -
+          chmod 755 ldid
+          file ldid
+          otool -L ldid
+          echo "$PWD" >> "$GITHUB_PATH"
+      - name: Verify signing on disposable iOS binary
+        run: |
+          set -eu
+          cd "$RUNNER_TEMP"
+          printf 'int main(void){return 0;}' | xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=15.0 -x c - -o probe
+          ldid -S probe
+      - name: Install Theos
+        timeout-minutes: 8
+        run: git clone --depth 1 --recursive https://github.com/theos/theos.git "$HOME/theos"
+      - name: Resolve pods
+        working-directory: gateway/src
+        timeout-minutes: 8
+        run: pod install
       - name: Build
         working-directory: gateway
         run: |
